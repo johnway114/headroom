@@ -19,7 +19,7 @@ let package = Package(
             name: "HeadroomTests",
             dependencies: ["HeadroomCore"],
             path: "Tests/HeadroomTests",
-            resources: [.copy("fixture.json")]
+            resources: [.copy("fixture.json"), .copy("agy-usage.json")]
         ),
     ]
 )

@@ -119,8 +119,11 @@ public enum Format {
             } else {
                 limits = group.reports.flatMap(\.displayLimits)
             }
-            let bits = limits.map { limit in
+            var bits = limits.map { limit in
                 "\(limitLabel(limit)) \(remainingPercent(limit.amount))%"
+            }
+            if bits.isEmpty, group.reports.contains(where: { $0.unavailableReason != nil }) {
+                bits = ["not available"]
             }
             return "\(ProviderStyle.title(group.provider)): \(bits.joined(separator: " · "))"
         }

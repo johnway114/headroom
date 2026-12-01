@@ -52,12 +52,11 @@ final class UsageStore {
     }
 
     private let cacheURL: URL
-    private let antigravityURL: URL
     private let ompOverride: URL?
+    private let agyOverride: URL?
     private var baseSnapshot: UsageSnapshot?
-    private var lastAntigravityMtime: Date?
-    private var directoryWatcher: DispatchSourceFileSystemObject?
-    private var antigravityReloadTask: Task<Void, Never>?
+    private var antigravityReport: ProviderReport?
+    private var isRefreshingAntigravity = false
     private static let stayAwakeKey = "stayAwake"
     private static let hiddenUsageEmailsKey = "hiddenUsageEmails"
     private var hiddenUsageEmails: Set<String> {
@@ -101,19 +100,13 @@ final class UsageStore {
         caffeinateProcess = nil
     }
 
-    func stopWatching() {
-        antigravityReloadTask?.cancel()
-        antigravityReloadTask = nil
-        directoryWatcher?.cancel()
-        directoryWatcher = nil
-    }
-
     init(
         cacheURL: URL? = nil,
-        antigravityURL: URL? = nil,
-        ompOverride: URL? = nil
+        ompOverride: URL? = nil,
+        agyOverride: URL? = nil
     ) {
         self.ompOverride = ompOverride
+        self.agyOverride = agyOverride
         let resolvedCacheURL: URL
         if let cacheURL {
             resolvedCacheURL = cacheURL
@@ -125,11 +118,7 @@ final class UsageStore {
             resolvedCacheURL = dir.appendingPathComponent("last.json")
         }
         self.cacheURL = resolvedCacheURL
-        self.antigravityURL = antigravityURL
-            ?? resolvedCacheURL.deletingLastPathComponent()
-                .appendingPathComponent(AntigravityUsage.cacheFileName)
         loadCache()
-        startWatchingAntigravityCache()
         if UserDefaults.standard.bool(forKey: Self.stayAwakeKey) {
             do {
                 try startCaffeinate()
@@ -159,47 +148,70 @@ final class UsageStore {
             lastAttempt = Date()
             clock = Date()
         }
-        guard let omp = OmpPath.resolve(override: ompOverride) else {
-            rebuildSnapshot(now: Date())
-            if snapshot != nil {
-                syncCalendar(onlyIfChanged: false)
+        // Antigravity (`agy /usage`) and omp are independent sources: fetch them
+        // together and let a failure in one leave the other's rows alone.
+        async let antigravity = Self.fetchAntigravity(override: agyOverride)
+        var ompFailure: Error?
+        var ompMissing = false
+        if let omp = OmpPath.resolve(override: ompOverride) {
+            do {
+                let data = try await Task.detached {
+                    try UsageFetcher.fetchJSON(omp: omp, invalidate: force)
+                }.value
+                baseSnapshot = try UsageSnapshot.decode(data)
+                try? data.write(to: cacheURL, options: .atomic)
+            } catch {
+                ompFailure = error
             }
-            error = UsageError.ompMissing.localizedDescription
-            return
+        } else {
+            ompFailure = UsageError.ompMissing
+            ompMissing = true
         }
-        do {
-            let data = try await Task.detached {
-                try UsageFetcher.fetchJSON(omp: omp, invalidate: force)
-            }.value
-            baseSnapshot = try UsageSnapshot.decode(data)
-            try? data.write(to: cacheURL, options: .atomic)
-            rebuildSnapshot(now: Date())
-            error = nil
+        antigravityReport = await antigravity
+        rebuildSnapshot(now: Date())
+        error = ompFailure?.localizedDescription
+        if ompFailure == nil || (ompMissing && snapshot != nil) {
             syncCalendar(onlyIfChanged: false)
-        } catch {
-            rebuildSnapshot(now: Date())
-            self.error = error.localizedDescription
+        } else {
+            // omp failed, so its windows are stale; only publish what changed.
+            syncCalendar(onlyIfChanged: true)
         }
     }
 
     func tick() {
         let now = Date()
         clock = now
-        let currentMtime = antigravityModificationDate()
-        let needsRolloverCheck = snapshot?.reports.contains { report in
-            report.provider == AntigravityUsage.providerID
-                && report.metadata?.source == "antigravity-cli"
-                && report.limits.contains { limit in
-                    guard let reset = limit.resetsAt else { return false }
-                    return now >= reset.addingTimeInterval(60)
+        // A window that reset since the last `agy /usage` read is shown stale until the
+        // next 15-minute refresh; ask `agy` again once instead of guessing the new share.
+        if !isRefreshing, !isRefreshingAntigravity, let report = antigravityReport,
+           AgyUsage.needsRefresh(report, now: now)
+        {
+            isRefreshingAntigravity = true
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                defer { self.isRefreshingAntigravity = false }
+                self.antigravityReport = await Self.fetchAntigravity(override: self.agyOverride)
+                if self.rebuildSnapshot(now: Date()) {
+                    self.syncCalendar(onlyIfChanged: true)
                 }
-        } ?? false
-        if currentMtime != lastAntigravityMtime || needsRolloverCheck {
-            let changed = rebuildSnapshot(now: now)
-            if changed {
-                syncCalendar(onlyIfChanged: true)
             }
         }
+    }
+
+    /// Reads Antigravity quota through the official CLI. Never throws: any failure becomes a
+    /// "Not available" report carrying the reason, so the menu never shows an unverified number.
+    private static func fetchAntigravity(override: URL?) async -> ProviderReport {
+        await Task.detached {
+            do {
+                guard let agy = AgyPath.resolve(override: override) else {
+                    throw AgyUsageError.notInstalled
+                }
+                let data = try AgyUsageFetcher.fetchJSON(agy: agy)
+                return try AgyUsage.decodeReport(data, fetchedAt: Date())
+            } catch {
+                return AgyUsage.unavailableReport(reason: error.localizedDescription, fetchedAt: Date())
+            }
+        }.value
     }
 
     private func loadCache() {
@@ -213,8 +225,6 @@ final class UsageStore {
 
     @discardableResult
     private func rebuildSnapshot(now: Date) -> Bool {
-        lastAntigravityMtime = antigravityModificationDate()
-        let antigravityReport = AntigravityUsage.loadReport(from: antigravityURL, now: now)
         let merged: UsageSnapshot?
         if let baseSnapshot {
             merged = baseSnapshot.merging(antigravityReport).excludingEmails(hiddenUsageEmails)
@@ -229,48 +239,5 @@ final class UsageStore {
         let changed = merged != snapshot
         snapshot = merged
         return changed
-    }
-
-    private func antigravityModificationDate() -> Date? {
-        let values = try? antigravityURL.resourceValues(forKeys: [.contentModificationDateKey])
-        return values?.contentModificationDate
-    }
-
-    private func startWatchingAntigravityCache() {
-        let dirURL = antigravityURL.deletingLastPathComponent()
-        try? FileManager.default.createDirectory(at: dirURL, withIntermediateDirectories: true)
-        let fd = open(dirURL.path, O_EVTONLY)
-        guard fd >= 0 else { return }
-        let source = DispatchSource.makeFileSystemObjectSource(
-            fileDescriptor: fd,
-            eventMask: [.write, .rename],
-            queue: .main
-        )
-        source.setEventHandler { [weak self] in
-            Task { @MainActor [weak self] in
-                self?.scheduleAntigravityReload()
-            }
-        }
-        source.setCancelHandler {
-            close(fd)
-        }
-        source.resume()
-        directoryWatcher = source
-    }
-
-    private func scheduleAntigravityReload() {
-        antigravityReloadTask?.cancel()
-        antigravityReloadTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .seconds(1))
-            guard !Task.isCancelled, let self else { return }
-            let currentMtime = self.antigravityModificationDate()
-            guard currentMtime != self.lastAntigravityMtime else { return }
-            let now = Date()
-            self.clock = now
-            let changed = self.rebuildSnapshot(now: now)
-            if changed {
-                self.syncCalendar(onlyIfChanged: true)
-            }
-        }
     }
 }

@@ -156,6 +156,9 @@ public struct ProviderReport: Codable, Sendable, Hashable, Identifiable {
     public var limits: [UsageLimit]
     public var resetCredits: ResetCredits?
     public var metadata: ProviderMetadata?
+    /// Set instead of limits when the source could not be read. The popover shows
+    /// "Not available" with this reason rather than a number that might be wrong.
+    public var unavailableReason: String?
 
     public var id: String {
         let account = metadata?.accountId ?? metadata?.email ?? ""
@@ -171,21 +174,38 @@ public struct ProviderReport: Codable, Sendable, Hashable, Identifiable {
         fetchedAt: Double,
         limits: [UsageLimit] = [],
         resetCredits: ResetCredits? = nil,
-        metadata: ProviderMetadata? = nil
+        metadata: ProviderMetadata? = nil,
+        unavailableReason: String? = nil
     ) {
         self.provider = provider
         self.fetchedAt = fetchedAt
         self.limits = limits
         self.resetCredits = resetCredits
         self.metadata = metadata
+        self.unavailableReason = unavailableReason
     }
+
+    /// Limits that drive the menu bar mark, ordering, tooltip and Calendar reset events.
     public var displayLimits: [UsageLimit] {
-        Self.visibleLimits(in: limits, provider: provider).sorted { lhs, rhs in
+        Self.sorted(Self.visibleLimits(in: limits, provider: provider))
+    }
+
+    /// Limits the popover lists. Equal to `displayLimits`, except that Antigravity's
+    /// Claude and GPT quota pool is listed after the Gemini pool, as the Antigravity app
+    /// does, without ever counting toward the menu bar mark or Calendar.
+    public var popoverLimits: [UsageLimit] {
+        guard provider == "google-antigravity" else { return displayLimits }
+        let thirdParty = Self.sorted(limits.filter(Self.isAntigravityThirdParty))
+        return displayLimits + thirdParty
+    }
+
+    private static func sorted(_ limits: [UsageLimit]) -> [UsageLimit] {
+        limits.sorted { lhs, rhs in
             let lhsGroup = Format.limitGroup(lhs)
             let rhsGroup = Format.limitGroup(rhs)
             if lhsGroup != rhsGroup {
-                if lhsGroup == "Google" { return true }
-                if rhsGroup == "Google" { return false }
+                if isLeadGroup(lhsGroup) { return true }
+                if isLeadGroup(rhsGroup) { return false }
                 return lhsGroup < rhsGroup
             }
             let lhsDuration = lhs.window?.durationMs ?? Double.greatestFiniteMagnitude
@@ -195,6 +215,10 @@ public struct ProviderReport: Codable, Sendable, Hashable, Identifiable {
             }
             return lhs.id < rhs.id
         }
+    }
+
+    private static func isLeadGroup(_ group: String) -> Bool {
+        group == "Google" || group == "Gemini"
     }
 
     /// Visible limits: excludes third-party Antigravity windows and Anthropic Fable tiers.

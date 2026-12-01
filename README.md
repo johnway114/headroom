@@ -2,7 +2,7 @@
 
 A native macOS menu bar extra that shows how much [Oh My Pi](https://github.com/can1357/oh-my-pi) usage you have left, per provider, at a glance.
 
-Headroom shells `omp usage --json` on a schedule and renders the result as a status item plus popover. No browser, no Electron, no resident `omp` process — one small SwiftUI app.
+Headroom shells `omp usage --json` on a schedule and renders the result as a status item plus popover; Gemini (Google Antigravity) quota is read from Google's own `agy` CLI instead (see below). No browser, no Electron, no resident `omp` process — one small SwiftUI app.
 
 ## What it shows
 
@@ -59,37 +59,32 @@ To hide specific provider accounts from Headroom without logging them out of
 `omp`, set their email addresses or `provider:email` identifiers as a macOS preference:
 
 ```sh
-defaults write com.johnconway.headroom hiddenUsageEmails -array "google-antigravity:user@example.com"
+defaults write com.johnconway.headroom hiddenUsageEmails -array "openai:user@example.com"
 ```
 
 Headroom applies this to both fresh usage data and its cached snapshot. You can provide
 either a plain email (to exclude across all providers) or prefix it with the provider/alias
-(e.g. `google-antigravity:user@example.com`, `gemini:user@example.com`, `openai:user@example.com`).
+(e.g. `openai:user@example.com`, `anthropic:user@example.com`).
 
-### Antigravity CLI (`agy`) quota integration
+### Gemini (Google Antigravity) quota
 
-Headroom also merges live Gemini quota snapshots written by the Antigravity CLI's custom `statusLine` hook into `~/Library/Caches/com.johnconway.headroom/antigravity.json`, without running Gemini through `omp`.
-
-Install the capture script and enable it in `~/.gemini/antigravity-cli/settings.json`:
+Gemini quota comes from Google's own Antigravity CLI, not from `omp`. On every refresh Headroom runs
 
 ```sh
-cp Scripts/antigravity-statusline.sh ~/.gemini/antigravity-cli/headroom-statusline.sh
-chmod +x ~/.gemini/antigravity-cli/headroom-statusline.sh
+agy -p "/usage" --output-format json --log-file /dev/null
 ```
 
-```json
-{
-  "statusLine": {
-    "type": "command",
-    "command": "~/.gemini/antigravity-cli/headroom-statusline.sh",
-    "enabled": true,
-    "padding": 0,
-    "stack_with_default": true
-  }
-}
+which prints the account's live quota, the same figures `/usage` shows inside `agy`. The command starts no model turn (`num_turns: 0`, zero tokens), so reading it never spends plan quota. Headroom does not read, copy or send Antigravity's sign-in tokens, and does not call Google's servers itself; `agy` is Google's unmodified CLI run through its supported print mode, which Antigravity's terms allow. The child process gets a minimal environment, so no API keys are passed on.
+
+The popover lists one row per model group and window, as `/usage` groups them: **Gemini (5 Hour)** and **Gemini (Weekly)** drive the menu bar mark and Calendar; **Claude and GPT (Weekly)** is listed below them for reference and never counts toward the mark. Percentages are *remaining*, like the Anthropic rows, and a window the CLI marks disabled (a 5-hour window while the weekly limit is spent) is left out. When a window's reset time passes, Headroom asks `agy` again instead of guessing.
+
+If `agy` is missing, signed out, slow or prints something unexpected, the Gemini section reads **Not available** with the reason; Headroom never shows a stale or guessed number. It looks for `agy` in `~/.local/bin`, Homebrew, or a login shell `PATH`; point it at a specific binary with:
+
+```sh
+defaults write com.johnconway.headroom agyPath /path/to/agy
 ```
 
-Whenever `agy` runs in a terminal, it writes the latest quota snapshot atomically and Headroom picks it up automatically for the menu bar indicator, popover, and Calendar reset syncing. If a cached window's reset time passes while `agy` is closed, Headroom rolls that window back to 100% after a 60-second grace window until `agy` reports a new snapshot.
+`agy /usage` does not report the account email, so `hiddenUsageEmails` cannot hide the Gemini section. Earlier versions read a `statusLine` hook's cache (`~/Library/Caches/com.johnconway.headroom/antigravity.json`); that is no longer used, and the hook and its settings entry can be removed from `~/.gemini/antigravity-cli`.
 
 
 ## Development

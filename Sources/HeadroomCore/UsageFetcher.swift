@@ -39,13 +39,16 @@ public enum OmpPath {
         if let hit = candidates.first(where: { FileManager.default.isExecutableFile(atPath: $0.path) }) {
             return hit
         }
-        return whichOmp()
+        return ExecutableLookup.loginShell("omp")
     }
+}
 
-    private static func whichOmp() -> URL? {
+enum ExecutableLookup {
+    /// Resolves `name` the way an interactive login shell would, for installs outside the usual bin directories.
+    static func loginShell(_ name: String) -> URL? {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/zsh")
-        process.arguments = ["-lic", "command -v omp"]
+        process.arguments = ["-lic", "command -v \(name)"]
         process.currentDirectoryURL = FileManager.default.homeDirectoryForCurrentUser
         let pipe = Pipe()
         process.standardOutput = pipe

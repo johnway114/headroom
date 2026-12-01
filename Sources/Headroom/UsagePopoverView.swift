@@ -166,7 +166,10 @@ private struct ProviderSection: View {
                 MultiAccountLimits(group: group, now: now)
             } else {
                 ForEach(group.reports) { report in
-                    ForEach(report.displayLimits) { limit in
+                    if let reason = report.unavailableReason {
+                        UnavailableRow(reason: reason)
+                    }
+                    ForEach(report.popoverLimits) { limit in
                         LimitRow(limit: limit, now: now)
                     }
                     if let count = report.resetCredits?.availableCount, count > 0 {
@@ -187,7 +190,7 @@ private struct MultiAccountLimits: View {
 
     private var windows: [UsageLimit] {
         var seen = Set<String>()
-        return group.reports.flatMap(\.displayLimits).filter { seen.insert($0.id).inserted }
+        return group.reports.flatMap(\.popoverLimits).filter { seen.insert($0.id).inserted }
     }
 
     var body: some View {
@@ -216,7 +219,7 @@ private struct MultiAccountLimits: View {
                             .frame(width: 62, alignment: .leading)
                             .fixedSize(horizontal: false, vertical: true)
                         ForEach(group.reports) { report in
-                            if let limit = report.displayLimits.first(where: { $0.id == window.id }) {
+                            if let limit = report.popoverLimits.first(where: { $0.id == window.id }) {
                                 VStack(spacing: 3) {
                                     HStack(alignment: .firstTextBaseline, spacing: 3) {
                                         if let reset = limit.resetsAt {
@@ -260,6 +263,24 @@ private struct MultiAccountLimits: View {
         }
         .scrollIndicators(.hidden)
         .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
+/// Shown in place of a usage row when a source cannot be read: never a number that might be wrong.
+private struct UnavailableRow: View {
+    let reason: String
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text("Not available")
+                .font(.system(size: 12))
+                .foregroundStyle(Palette.ink)
+            Text(reason)
+                .font(.system(size: 10))
+                .foregroundStyle(Palette.mute)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .accessibilityElement(children: .combine)
     }
 }
 
