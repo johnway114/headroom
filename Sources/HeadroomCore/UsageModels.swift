@@ -5,6 +5,16 @@ public struct UsageSnapshot: Codable, Sendable, Hashable {
     public var reports: [ProviderReport]
     public var capacity: [String: [CapacityWindow]]?
 
+    public init(
+        generatedAt: Double,
+        reports: [ProviderReport],
+        capacity: [String: [CapacityWindow]]? = nil
+    ) {
+        self.generatedAt = generatedAt
+        self.reports = reports
+        self.capacity = capacity
+    }
+
     public var generatedDate: Date {
         Date(timeIntervalSince1970: generatedAt / 1000)
     }
@@ -16,11 +26,71 @@ public struct UsageSnapshot: Codable, Sendable, Hashable {
         }
         return try JSONDecoder().decode(UsageSnapshot.self, from: payload)
     }
+    
+    /// Returns a snapshot with reports for the supplied account emails or provider:email identifiers removed.
+    /// Matching is case-insensitive and affects display data only; the provider
+    /// credential remains authenticated.
+    public func excludingEmails(_ emails: Set<String>) -> UsageSnapshot {
+        let normalized = Set(
+            emails.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+                .filter { !$0.isEmpty }
+        )
+        guard !normalized.isEmpty else { return self }
+
+        var filtered = self
+        filtered.reports.removeAll { report in
+            guard let email = report.metadata?.email?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() else { return false }
+            if normalized.contains(email) { return true }
+            let provider = report.provider.lowercased()
+            if normalized.contains("\(provider):\(email)") { return true }
+            for alias in ProviderStyle.aliases(for: provider) {
+                if normalized.contains("\(alias):\(email)") { return true }
+            }
+            return false
+        }
+        return filtered
+    }
+
+    /// Merges a supplemental provider report (for example, from Antigravity CLI)
+    /// into this snapshot without creating duplicate entries for the same account.
+    public func merging(_ supplemental: ProviderReport?) -> UsageSnapshot {
+        guard let supplemental else { return self }
+        var merged = self
+        let targetProvider = supplemental.provider.lowercased()
+        let targetEmail = Self.normalizedEmail(supplemental.metadata?.email)
+
+        if let index = merged.reports.firstIndex(where: { existing in
+            guard existing.provider.lowercased() == targetProvider else { return false }
+            let existingEmail = Self.normalizedEmail(existing.metadata?.email)
+            if let targetEmail, let existingEmail {
+                return existingEmail == targetEmail
+            }
+            return targetEmail == nil || existingEmail == nil
+        }) {
+            if supplemental.fetchedAt >= merged.reports[index].fetchedAt {
+                merged.reports[index] = supplemental
+            }
+        } else {
+            merged.reports.append(supplemental)
+        }
+        merged.generatedAt = max(merged.generatedAt, supplemental.fetchedAt)
+        return merged
+    }
+
+    private static func normalizedEmail(_ email: String?) -> String? {
+        guard let trimmed = email?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !trimmed.isEmpty
+        else { return nil }
+        return trimmed
+    }
 
     public var groupedProviders: [ProviderGroup] {
         var order: [String] = []
         var map: [String: [ProviderReport]] = [:]
         for report in reports {
+            if Self.isXAI(report.provider) {
+                continue
+            }
             if map[report.provider] == nil {
                 order.append(report.provider)
             }
@@ -35,11 +105,16 @@ public struct UsageSnapshot: Codable, Sendable, Hashable {
     }
 
     public var tightest: (ProviderReport, UsageLimit)? {
-        reports
-            .flatMap { report in report.limits.map { (report, $0) } }
+        groupedProviders
+            .flatMap { group in group.reports.flatMap { report in report.displayLimits.map { (report, $0) } } }
             .min { lhs, rhs in
                 lhs.1.remainingShare < rhs.1.remainingShare
             }
+    }
+
+    private static func isXAI(_ provider: String) -> Bool {
+        let p = provider.lowercased()
+        return p == "xai-oauth" || p == "xai"
     }
 }
 
@@ -49,11 +124,29 @@ public struct ProviderGroup: Sendable, Hashable, Identifiable {
     public var reports: [ProviderReport]
 
     public var minRemaining: Double {
-        reports.flatMap(\.limits).map(\.remainingShare).min() ?? 1
+        reports.flatMap(\.displayLimits).map(\.remainingShare).min() ?? 1
     }
 
     public var showsAccountLabels: Bool {
         reports.count > 1
+    }
+
+    /// Providers that surface a single "Overall" summary row: one number for
+    /// the tightest binding window across every account, reset time included.
+    private static let overallSummaryProviders: Set<String> = ["opencode-go"]
+
+    public var overallLimit: UsageLimit? {
+        guard Self.overallSummaryProviders.contains(provider) else { return nil }
+        guard let binding = reports.flatMap(\.displayLimits)
+            .min(by: { $0.remainingShare < $1.remainingShare })
+        else { return nil }
+        return UsageLimit(
+            id: "\(provider):overall",
+            label: "Overall",
+            window: binding.window,
+            amount: binding.amount,
+            status: binding.status
+        )
     }
 }
 
@@ -71,6 +164,67 @@ public struct ProviderReport: Codable, Sendable, Hashable, Identifiable {
 
     public var fetchedDate: Date {
         Date(timeIntervalSince1970: fetchedAt / 1000)
+    }
+
+    public init(
+        provider: String,
+        fetchedAt: Double,
+        limits: [UsageLimit] = [],
+        resetCredits: ResetCredits? = nil,
+        metadata: ProviderMetadata? = nil
+    ) {
+        self.provider = provider
+        self.fetchedAt = fetchedAt
+        self.limits = limits
+        self.resetCredits = resetCredits
+        self.metadata = metadata
+    }
+    public var displayLimits: [UsageLimit] {
+        Self.visibleLimits(in: limits, provider: provider).sorted { lhs, rhs in
+            let lhsGroup = Format.limitGroup(lhs)
+            let rhsGroup = Format.limitGroup(rhs)
+            if lhsGroup != rhsGroup {
+                if lhsGroup == "Google" { return true }
+                if rhsGroup == "Google" { return false }
+                return lhsGroup < rhsGroup
+            }
+            let lhsDuration = lhs.window?.durationMs ?? Double.greatestFiniteMagnitude
+            let rhsDuration = rhs.window?.durationMs ?? Double.greatestFiniteMagnitude
+            if lhsDuration != rhsDuration {
+                return lhsDuration < rhsDuration
+            }
+            return lhs.id < rhs.id
+        }
+    }
+
+    /// Visible limits: excludes third-party Antigravity windows and Anthropic Fable tiers.
+    static func visibleLimits(
+        in limits: [UsageLimit],
+        provider: String
+    ) -> [UsageLimit] {
+        if provider == "google-antigravity" {
+            return limits.filter { !Self.isAntigravityThirdParty($0) }
+        }
+        if provider == "anthropic" {
+            return limits.filter { !Self.isFableLimit($0) }
+        }
+        return limits
+    }
+
+    private static func isFableLimit(_ limit: UsageLimit) -> Bool {
+        if limit.id == "anthropic:7d:fable" { return true }
+        if limit.scope?.tier?.lowercased() == "fable" { return true }
+        if limit.label.localizedCaseInsensitiveContains("fable") { return true }
+        return false
+    }
+
+    private static func isAntigravityThirdParty(_ limit: UsageLimit) -> Bool {
+        let parts = limit.id.split(separator: ":")
+        guard parts.count >= 2 else { return false }
+        switch parts[1].lowercased() {
+        case "anthropic", "openai", "3p": return true
+        default: return false
+        }
     }
 }
 
@@ -93,7 +247,23 @@ public struct UsageLimit: Codable, Sendable, Hashable, Identifiable {
     public var resetsAt: Date? {
         window?.resetsDate
     }
+    public init(
+        id: String,
+        label: String,
+        scope: LimitScope? = nil,
+        window: LimitWindow? = nil,
+        amount: LimitAmount,
+        status: String
+    ) {
+        self.id = id
+        self.label = label
+        self.scope = scope
+        self.window = window
+        self.amount = amount
+        self.status = status
+    }
 }
+
 
 public struct LimitScope: Codable, Sendable, Hashable {
     public var provider: String?
@@ -113,7 +283,19 @@ public struct LimitWindow: Codable, Sendable, Hashable {
     public var resetsDate: Date? {
         resetsAt.map { Date(timeIntervalSince1970: $0 / 1000) }
     }
+    public init(
+        id: String? = nil,
+        label: String? = nil,
+        durationMs: Double? = nil,
+        resetsAt: Double? = nil
+    ) {
+        self.id = id
+        self.label = label
+        self.durationMs = durationMs
+        self.resetsAt = resetsAt
+    }
 }
+
 
 public struct LimitAmount: Codable, Sendable, Hashable {
     public var used: Double?

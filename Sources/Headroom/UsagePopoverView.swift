@@ -3,6 +3,9 @@ import HeadroomCore
 import SwiftUI
 
 struct UsagePopoverView: View {
+    /// The popover's one fixed dimension; its height is whatever the rows need.
+    static let width: CGFloat = 312
+
     @Bindable var store: UsageStore
 
     var body: some View {
@@ -14,8 +17,8 @@ struct UsagePopoverView: View {
         .padding(.horizontal, 14)
         .padding(.top, 12)
         .padding(.bottom, 10)
-        .frame(width: 312)
-        .fixedSize(horizontal: true, vertical: true)
+        .frame(width: Self.width)
+        .fixedSize(horizontal: false, vertical: true)
         .background(Palette.paper)
     }
 
@@ -69,18 +72,44 @@ struct UsagePopoverView: View {
     }
 
     private var footer: some View {
-        HStack(spacing: 12) {
-            Button(store.isRefreshing ? "Refreshing" : "Refresh") {
-                Task { await store.refresh(force: true) }
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Button {
+                    Task { await store.refresh(force: true) }
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                }
+                .accessibilityLabel(store.isRefreshing ? "Refreshing" : "Refresh")
+                .help("Refresh usage")
+                .disabled(store.isRefreshing)
+                Spacer(minLength: 0)
+                Button {
+                    NSApplication.shared.terminate(nil)
+                } label: {
+                    Image(systemName: "power")
+                }
+                .accessibilityLabel("Quit Headroom")
+                .help("Quit Headroom")
             }
-            .disabled(store.isRefreshing)
-            Spacer()
-            if store.isBundled {
-                Toggle("Open at login", isOn: loginBinding)
+            .frame(maxWidth: .infinity)
+
+            HStack(spacing: 12) {
+                Toggle("Keep awake on power", isOn: stayAwakeBinding)
                     .toggleStyle(.checkbox)
+                    .fixedSize()
+                    .help("Prevent idle sleep on external power. For a closed lid, connect a monitor, power, and an external keyboard and mouse; macOS handles closed-display mode.")
+                if store.isBundled {
+                    Toggle("Open at login", isOn: loginBinding)
+                        .toggleStyle(.checkbox)
+                        .fixedSize()
+                }
+                Spacer(minLength: 0)
             }
-            Button("Quit") {
-                NSApplication.shared.terminate(nil)
+            if let error = store.calendarError {
+                Text(error)
+                    .font(.system(size: 11))
+                    .foregroundStyle(Palette.spent)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
         .buttonStyle(.plain)
@@ -95,6 +124,13 @@ struct UsagePopoverView: View {
             set: { store.openAtLogin = $0 }
         )
     }
+    private var stayAwakeBinding: Binding<Bool> {
+        Binding(
+            get: { store.stayAwake },
+            set: { store.stayAwake = $0 }
+        )
+    }
+
 
     private var statusCaption: String {
         if store.isRefreshing { return "updating" }
@@ -116,23 +152,114 @@ private struct ProviderSection: View {
                 .tracking(0.8)
                 .foregroundStyle(Palette.mute)
 
-            ForEach(group.reports) { report in
-                if group.showsAccountLabels, let label = Format.accountLabel(report.metadata) {
-                    Text(label)
-                        .font(.system(size: 10))
-                        .foregroundStyle(Palette.mute)
-                        .padding(.top, 2)
+            if let overall = group.overallLimit {
+                LimitRow(limit: overall, now: now)
+                    .padding(.top, 2)
+                ForEach(group.reports) { report in
+                    if let count = report.resetCredits?.availableCount, count > 0 {
+                        Text(count == 1 ? "1 saved reset" : "\(count) saved resets")
+                            .font(.system(size: 10))
+                            .foregroundStyle(Palette.mute)
+                    }
                 }
-                ForEach(report.limits) { limit in
-                    LimitRow(limit: limit, now: now)
-                }
-                if let count = report.resetCredits?.availableCount, count > 0 {
-                    Text(count == 1 ? "1 saved reset" : "\(count) saved resets")
-                        .font(.system(size: 10))
-                        .foregroundStyle(Palette.mute)
+            } else if group.showsAccountLabels {
+                MultiAccountLimits(group: group, now: now)
+            } else {
+                ForEach(group.reports) { report in
+                    ForEach(report.displayLimits) { limit in
+                        LimitRow(limit: limit, now: now)
+                    }
+                    if let count = report.resetCredits?.availableCount, count > 0 {
+                        Text(count == 1 ? "1 saved reset" : "\(count) saved resets")
+                            .font(.system(size: 10))
+                            .foregroundStyle(Palette.mute)
+                    }
                 }
             }
         }
+    }
+}
+
+/// Shared window labels keep multiple accounts comparable without stacking sections.
+private struct MultiAccountLimits: View {
+    let group: ProviderGroup
+    let now: Date
+
+    private var windows: [UsageLimit] {
+        var seen = Set<String>()
+        return group.reports.flatMap(\.displayLimits).filter { seen.insert($0.id).inserted }
+    }
+
+    var body: some View {
+        ScrollView(.horizontal) {
+            Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 8) {
+                GridRow {
+                    Text("Remaining")
+                        .font(.system(size: 9))
+                        .foregroundStyle(Palette.mute)
+                        .frame(width: 62, alignment: .leading)
+                    ForEach(group.reports) { report in
+                        let label = Format.accountLabel(report.metadata) ?? "Account"
+                        Text(label)
+                            .font(.system(size: 10, weight: .medium))
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .frame(width: 103, alignment: .leading)
+                            .help(label)
+                    }
+                }
+                ForEach(windows) { window in
+                    GridRow(alignment: .center) {
+                        Text(Format.limitLabel(window).replacingOccurrences(of: "Claude ", with: ""))
+                            .font(.system(size: 10))
+                            .foregroundStyle(Palette.mute)
+                            .frame(width: 62, alignment: .leading)
+                            .fixedSize(horizontal: false, vertical: true)
+                        ForEach(group.reports) { report in
+                            if let limit = report.displayLimits.first(where: { $0.id == window.id }) {
+                                VStack(spacing: 3) {
+                                    HStack(alignment: .firstTextBaseline, spacing: 3) {
+                                        if let reset = limit.resetsAt {
+                                            Text(Format.reset(reset, now: now))
+                                                .font(.system(size: 10).monospacedDigit())
+                                                .foregroundStyle(Palette.mute)
+                                        }
+                                        Spacer(minLength: 0)
+                                        Text("\(Format.remainingPercent(limit.amount))%")
+                                            .font(.system(size: 11, weight: .medium).monospacedDigit())
+                                            .foregroundStyle(limit.isExhausted ? Palette.spent : Palette.ink)
+                                    }
+                                    RemainingBar(share: limit.remainingShare, spent: limit.isExhausted)
+                                }
+                                .frame(width: 103)
+                                .accessibilityElement(children: .ignore)
+                                .accessibilityLabel("\(Format.accountLabel(report.metadata) ?? "Account"), \(Format.limitLabel(limit))")
+                                .accessibilityValue("\(Format.remainingPercent(limit.amount)) percent remaining\(limit.resetsAt.map { ", resets in \(Format.reset($0, now: now))" } ?? "")")
+                            } else {
+                                Text("—")
+                                    .foregroundStyle(Palette.mute)
+                                    .frame(width: 103)
+                                    .accessibilityLabel("Usage unavailable")
+                            }
+                        }
+                    }
+                }
+                if group.reports.contains(where: { ($0.resetCredits?.availableCount ?? 0) > 0 }) {
+                    GridRow {
+                        Text("Saved resets")
+                            .font(.system(size: 10))
+                            .foregroundStyle(Palette.mute)
+                        ForEach(group.reports) { report in
+                            Text("\(report.resetCredits?.availableCount ?? 0)")
+                                .font(.system(size: 10).monospacedDigit())
+                                .frame(width: 103, alignment: .trailing)
+                        }
+                    }
+                }
+            }
+        }
+        .scrollIndicators(.hidden)
+        .fixedSize(horizontal: false, vertical: true)
     }
 }
 
@@ -143,7 +270,7 @@ private struct LimitRow: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Text(limit.label)
+                Text(Format.limitLabel(limit))
                     .font(.system(size: 12))
                     .foregroundStyle(Palette.ink)
                     .lineLimit(1)
@@ -162,6 +289,7 @@ private struct LimitRow: View {
         }
     }
 }
+
 
 private struct RemainingBar: View {
     let share: Double

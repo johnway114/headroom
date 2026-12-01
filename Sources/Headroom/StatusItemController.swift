@@ -11,6 +11,10 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
     private var refreshTimer: Timer?
     private var clockTimer: Timer?
     private var snapshotWatch: Task<Void, Never>?
+    private var outsideClickMonitor: Any?
+    private var panel: PopoverHostingController<UsagePopoverView>?
+    /// What the popover currently hangs off: the status item, or its stand-in.
+    private weak var anchorView: NSView?
 
     init(store: UsageStore) {
         self.store = store
@@ -41,14 +45,13 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
         popover.behavior = .transient
         popover.animates = false
         popover.delegate = self
-        popover.contentSize = NSSize(width: 312, height: 80)
-        let root = UsagePopoverView(store: store)
-        let hosting = PopoverHostingController(rootView: root)
-        hosting.onSizeChange = { [weak self] size in
-            guard size.width > 0, size.height > 40 else { return }
-            self?.popover.contentSize = NSSize(width: 312, height: size.height)
-        }
+        let hosting = PopoverHostingController(rootView: UsagePopoverView(store: store))
+        hosting.onLayout = { [weak self] in self?.reanchorPopover() }
         popover.contentViewController = hosting
+        panel = hosting
+        // Builds the SwiftUI view and sizes the popover now, so the first open is
+        // neither cold nor a resize.
+        fitPopoverToPanel()
 
         guard let button = statusItem.button else { return }
         button.imagePosition = .imageOnly
@@ -90,16 +93,70 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
         guard let button = statusItem.button else { return }
         if popover.isShown { return }
         NSApp.activate(ignoringOtherApps: true)
-        if buttonIsOnScreen(button) {
-            popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+        if statusButtonIsVisible(button) {
+            present(from: button)
             button.highlight(true)
-        } else if let view = fallbackWindow.contentView, let screen = NSScreen.main {
-            let origin = NSPoint(x: screen.frame.maxX - 328, y: screen.visibleFrame.maxY - 2)
-            fallbackWindow.setFrame(NSRect(origin: origin, size: NSSize(width: 2, height: 2)), display: false)
-            fallbackWindow.orderFront(nil)
-            popover.show(relativeTo: view.bounds, of: view, preferredEdge: .minY)
+        } else {
+            presentFromMenuBarEdge(itemFrame: button.window.map { $0.convertToScreen(button.bounds) })
         }
+        installOutsideClickMonitor()
+
         Task { await store.refresh(force: false) }
+    }
+
+    /// Drops the popover out of the menu bar when the status item itself cannot be
+    /// used as an anchor. When the front app's menus crowd the bar, macOS parks the
+    /// item off screen (x far to the left of the display), and anchoring a popover
+    /// there puts it nowhere near the bar with its arrow off screen. An invisible
+    /// stand-in the size of a status item goes in the menu bar instead, so the
+    /// popover still drops out of the bar, arrow and all.
+    private func presentFromMenuBarEdge(itemFrame: NSRect?) {
+        guard let view = fallbackWindow.contentView, let screen = NSScreen.main else { return }
+        let bar = menuBarRect(on: screen)
+        let centreX = MenuBarGeometry.anchorX(
+            item: itemFrame,
+            screen: screen.frame,
+            notch: notchRect(on: screen),
+            popoverWidth: Self.popoverWidth,
+            margin: Self.screenMargin)
+        let side = Self.anchorSide
+        fallbackWindow.setFrame(
+            NSRect(x: centreX - side / 2, y: bar.minY, width: side, height: side),
+            display: true)
+        fallbackWindow.orderFront(nil)
+        present(from: view)
+    }
+
+    private func present(from view: NSView) {
+        anchorView = view
+        fitPopoverToPanel()
+        popover.show(relativeTo: view.bounds, of: view, preferredEdge: .minY)
+    }
+
+    /// Sizes the popover to the panel before it is shown.
+    ///
+    /// NSPopover works out where its window goes when it is shown and then holds
+    /// that origin, so a panel that grows afterwards climbs upwards, over the menu
+    /// bar and off the top of the screen. Left to itself SwiftUI reports its height
+    /// a moment after the window appears, which opened the popover small and jumped
+    /// it into place; asking the panel what it needs first opens it at full size.
+    private func fitPopoverToPanel() {
+        guard let panel else { return }
+        let size = panel.sizeThatFits(
+            in: NSSize(width: Self.popoverWidth, height: .greatestFiniteMagnitude))
+        guard size.height > 1 else { return }
+        if popover.contentSize != size { popover.contentSize = size }
+    }
+
+    /// Backstop for a panel that changes height while it is open — a refresh that
+    /// adds or drops rows — which would otherwise leave it climbing off its anchor.
+    /// The drift check keeps re-seating it from looping.
+    private func reanchorPopover() {
+        guard popover.isShown, let view = anchorView, let window = view.window else { return }
+        let arrowLine = window.convertToScreen(view.convert(view.bounds, to: nil)).minY
+        let pane = popover.contentViewController?.view.window
+        if let pane, abs(pane.frame.maxY - arrowLine) < 1 { return }
+        popover.show(relativeTo: view.bounds, of: view, preferredEdge: .minY)
     }
 
     @objc private func togglePopover() {
@@ -113,17 +170,60 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
     func popoverDidClose(_ notification: Notification) {
         statusItem.button?.highlight(false)
         fallbackWindow.orderOut(nil)
+        removeOutsideClickMonitor()
     }
 
-    private func buttonIsOnScreen(_ button: NSStatusBarButton) -> Bool {
-        guard let window = button.window else { return false }
-        let frame = window.convertToScreen(button.bounds)
-        guard let screen = NSScreen.main else { return frame.width > 2 }
-        return frame.width > 2
-            && frame.minX > screen.visibleFrame.minX + 8
-            && frame.maxX < screen.visibleFrame.maxX + 8
-            && frame.minY > screen.visibleFrame.minY
+    private func installOutsideClickMonitor() {
+        guard outsideClickMonitor == nil else { return }
+        outsideClickMonitor = NSEvent.addGlobalMonitorForEvents(
+            matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.popover.performClose(nil)
+            }
+        }
     }
+
+    private func removeOutsideClickMonitor() {
+        guard let outsideClickMonitor else { return }
+        NSEvent.removeMonitor(outsideClickMonitor)
+        self.outsideClickMonitor = nil
+    }
+
+    /// Whether the status item is really sitting in the menu bar, where a popover
+    /// can hang off it.
+    private func statusButtonIsVisible(_ button: NSStatusBarButton) -> Bool {
+        guard let window = button.window, let screen = window.screen ?? NSScreen.main else {
+            return false
+        }
+        return MenuBarGeometry.holdsStatusItem(
+            window.convertToScreen(button.bounds),
+            screen: screen.frame,
+            visible: screen.visibleFrame,
+            thickness: NSStatusBar.system.thickness,
+            notch: notchRect(on: screen))
+    }
+
+    private func menuBarRect(on screen: NSScreen) -> NSRect {
+        MenuBarGeometry.menuBar(
+            screen: screen.frame,
+            visible: screen.visibleFrame,
+            thickness: NSStatusBar.system.thickness)
+    }
+
+    /// The camera housing, when this screen has one: the gap between the two
+    /// auxiliary areas the menu bar is split into.
+    private func notchRect(on screen: NSScreen) -> NSRect? {
+        guard let left = screen.auxiliaryTopLeftArea, let right = screen.auxiliaryTopRightArea,
+              right.minX > left.maxX
+        else { return nil }
+        return NSRect(x: left.maxX, y: left.minY, width: right.minX - left.maxX, height: left.height)
+    }
+
+    private static let screenMargin: CGFloat = 12
+    private static let popoverWidth = UsagePopoverView.width
+    /// A status item's own square, so the stand-in anchor matches the real one.
+    private static let anchorSide: CGFloat = 22
 
     private func renderButton() {
         guard let button = statusItem.button else { return }
@@ -147,18 +247,20 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
     }
 }
 
+/// Lets SwiftUI drive the popover's height: the content is a fixed-width column of
+/// rows and AppKit resizes the popover to whatever that column asks for, rather
+/// than the hand measurement that settled one row short and clipped the footer.
+/// Each layout is reported, because a resize moves the popover off its anchor.
 private final class PopoverHostingController<Content: View>: NSHostingController<Content> {
-    var onSizeChange: ((NSSize) -> Void)?
+    var onLayout: (() -> Void)?
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        sizingOptions = [.preferredContentSize]
+    }
 
     override func viewDidLayout() {
         super.viewDidLayout()
-        view.layoutSubtreeIfNeeded()
-        var size = view.fittingSize
-        size.width = 312
-        guard size.height > 60, size.height < 900 else { return }
-        if preferredContentSize != size {
-            preferredContentSize = size
-            onSizeChange?(size)
-        }
+        onLayout?()
     }
 }
