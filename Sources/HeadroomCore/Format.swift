@@ -110,6 +110,28 @@ public enum Format {
         return limit.label
     }
 
+    /// "just now", "12 min ago", "2 h 5 min ago", "3 d ago": how long ago an on-demand reading was taken.
+    public static func readAge(_ date: Date, now: Date = Date()) -> String {
+        let seconds = max(0, now.timeIntervalSince(date))
+        if seconds < 60 { return "just now" }
+        let minutes = Int(seconds / 60)
+        if minutes < 60 { return "\(minutes) min ago" }
+        if minutes < 24 * 60 {
+            let hours = minutes / 60
+            let rest = minutes % 60
+            return rest == 0 ? "\(hours) h ago" : "\(hours) h \(rest) min ago"
+        }
+        return "\(minutes / (24 * 60)) d ago"
+    }
+
+    /// Line shown with an on-demand reading, or nil when the report is not one.
+    /// Never reads as current: a reading carries its age, and a stale one says so.
+    public static func readingCaption(_ report: ProviderReport, now: Date = Date()) -> String? {
+        if report.awaitingRead == true { return "Click refresh to read Gemini usage" }
+        guard report.metadata?.source == AgyUsage.source, !report.limits.isEmpty else { return nil }
+        let age = "read \(readAge(report.fetchedDate, now: now))"
+        return report.stale == true ? "\(age) · out of date, click refresh" : age
+    }
 
     public static func tooltip(for snapshot: UsageSnapshot, now: Date = Date()) -> String {
         snapshot.groupedProviders.map { group in
@@ -122,8 +144,14 @@ public enum Format {
             var bits = limits.map { limit in
                 "\(limitLabel(limit)) \(remainingPercent(limit.amount))%"
             }
-            if bits.isEmpty, group.reports.contains(where: { $0.unavailableReason != nil }) {
-                bits = ["not available"]
+            if bits.isEmpty {
+                if group.reports.contains(where: { $0.stale == true }) {
+                    bits = ["not current"]
+                } else if group.reports.contains(where: { $0.awaitingRead == true }) {
+                    bits = ["not read yet"]
+                } else if group.reports.contains(where: { $0.unavailableReason != nil }) {
+                    bits = ["not available"]
+                }
             }
             return "\(ProviderStyle.title(group.provider)): \(bits.joined(separator: " · "))"
         }

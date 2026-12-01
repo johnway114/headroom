@@ -52,11 +52,20 @@ final class UsageStore {
     }
 
     private let cacheURL: URL
+    private let agyReadingURL: URL
     private let ompOverride: URL?
     private let agyOverride: URL?
     private var baseSnapshot: UsageSnapshot?
-    private var antigravityReport: ProviderReport?
-    private var isRefreshingAntigravity = false
+    /// Last Gemini reading from `agy`; nil until the owner has asked for one.
+    private var antigravityReading: ProviderReport?
+    private var lastGeminiAttempt: Date?
+    private(set) var isReadingGemini = false
+    private static let readGeminiOnOpenKey = "readGeminiOnOpen"
+
+    /// Off by default: read Gemini when the popover opens and the reading is older than 15 minutes.
+    var readGeminiOnOpen: Bool = UserDefaults.standard.bool(forKey: "readGeminiOnOpen") {
+        didSet { UserDefaults.standard.set(readGeminiOnOpen, forKey: Self.readGeminiOnOpenKey) }
+    }
     private static let stayAwakeKey = "stayAwake"
     private static let hiddenUsageEmailsKey = "hiddenUsageEmails"
     private var hiddenUsageEmails: Set<String> {
@@ -118,6 +127,8 @@ final class UsageStore {
             resolvedCacheURL = dir.appendingPathComponent("last.json")
         }
         self.cacheURL = resolvedCacheURL
+        self.agyReadingURL = resolvedCacheURL.deletingLastPathComponent()
+            .appendingPathComponent("gemini-reading.json")
         loadCache()
         if UserDefaults.standard.bool(forKey: Self.stayAwakeKey) {
             do {
@@ -140,6 +151,8 @@ final class UsageStore {
         await refresh(force: false)
     }
 
+    /// Refreshes the providers that Headroom polls (omp). It never runs `agy`: Gemini is
+    /// read only when the owner asks, through `readGemini()`.
     func refresh(force: Bool) async {
         if isRefreshing { return }
         isRefreshing = true
@@ -148,9 +161,6 @@ final class UsageStore {
             lastAttempt = Date()
             clock = Date()
         }
-        // Antigravity (`agy /usage`) and omp are independent sources: fetch them
-        // together and let a failure in one leave the other's rows alone.
-        async let antigravity = Self.fetchAntigravity(override: agyOverride)
         var ompFailure: Error?
         var ompMissing = false
         if let omp = OmpPath.resolve(override: ompOverride) {
@@ -167,7 +177,6 @@ final class UsageStore {
             ompFailure = UsageError.ompMissing
             ompMissing = true
         }
-        antigravityReport = await antigravity
         rebuildSnapshot(now: Date())
         error = ompFailure?.localizedDescription
         if ompFailure == nil || (ompMissing && snapshot != nil) {
@@ -178,40 +187,68 @@ final class UsageStore {
         }
     }
 
-    func tick() {
-        let now = Date()
-        clock = now
-        // A window that reset since the last `agy /usage` read is shown stale until the
-        // next 15-minute refresh; ask `agy` again once instead of guessing the new share.
-        if !isRefreshing, !isRefreshingAntigravity, let report = antigravityReport,
-           AgyUsage.needsRefresh(report, now: now)
-        {
-            isRefreshingAntigravity = true
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                defer { self.isRefreshingAntigravity = false }
-                self.antigravityReport = await Self.fetchAntigravity(override: self.agyOverride)
-                if self.rebuildSnapshot(now: Date()) {
-                    self.syncCalendar(onlyIfChanged: true)
-                }
-            }
-        }
+    /// The refresh button: omp and Gemini together. This and `popoverOpened()` are the only
+    /// paths that start `agy`.
+    func refreshAll() async {
+        async let gemini: Void = readGemini()
+        await refresh(force: true)
+        await gemini
     }
 
-    /// Reads Antigravity quota through the official CLI. Never throws: any failure becomes a
-    /// "Not available" report carrying the reason, so the menu never shows an unverified number.
-    private static func fetchAntigravity(override: URL?) async -> ProviderReport {
-        await Task.detached {
-            do {
+    /// Opening the popover reads Gemini only if the owner turned that on and the reading is
+    /// missing or older than 15 minutes.
+    func popoverOpened() {
+        guard readGeminiOnOpen,
+              AgyUsage.isDueOnOpen(antigravityReading, lastAttempt: lastGeminiAttempt, now: Date())
+        else { return }
+        Task { await readGemini() }
+    }
+
+    /// Reads Gemini usage through the official CLI, once, on request. A failure keeps the
+    /// previous reading (with its age) under the reason, or shows "Not available" if there
+    /// is none; it never turns into a number.
+    func readGemini() async {
+        if isReadingGemini { return }
+        isReadingGemini = true
+        lastGeminiAttempt = Date()
+        defer {
+            isReadingGemini = false
+            clock = Date()
+        }
+        let override = agyOverride
+        let result = await Task.detached { () -> Result<ProviderReport, Error> in
+            Result {
                 guard let agy = AgyPath.resolve(override: override) else {
                     throw AgyUsageError.notInstalled
                 }
                 let data = try AgyUsageFetcher.fetchJSON(agy: agy)
                 return try AgyUsage.decodeReport(data, fetchedAt: Date())
-            } catch {
-                return AgyUsage.unavailableReport(reason: error.localizedDescription, fetchedAt: Date())
             }
         }.value
+        switch result {
+        case .success(let report):
+            antigravityReading = report
+            AgyUsage.saveReading(report, to: agyReadingURL)
+        case .failure(let failure):
+            antigravityReading = AgyUsage.failedReport(
+                reason: failure.localizedDescription,
+                previous: antigravityReading,
+                failedAt: Date()
+            )
+        }
+        if rebuildSnapshot(now: Date()) {
+            syncCalendar(onlyIfChanged: true)
+        }
+    }
+
+    /// Every 30 seconds: advance the clock and re-judge whether the Gemini reading is still
+    /// current. Local only; nothing is fetched.
+    func tick() {
+        let now = Date()
+        clock = now
+        if rebuildSnapshot(now: now) {
+            syncCalendar(onlyIfChanged: true)
+        }
     }
 
     private func loadCache() {
@@ -220,21 +257,19 @@ final class UsageStore {
         {
             baseSnapshot = cached
         }
+        antigravityReading = AgyUsage.loadReading(from: agyReadingURL)
         rebuildSnapshot(now: Date())
     }
 
     @discardableResult
     private func rebuildSnapshot(now: Date) -> Bool {
-        let merged: UsageSnapshot?
+        let gemini = AgyUsage.presenting(antigravityReading ?? AgyUsage.awaitingReadReport(), now: now)
+        let merged: UsageSnapshot
         if let baseSnapshot {
-            merged = baseSnapshot.merging(antigravityReport).excludingEmails(hiddenUsageEmails)
-        } else if let antigravityReport {
-            merged = UsageSnapshot(
-                generatedAt: antigravityReport.fetchedAt,
-                reports: [antigravityReport]
-            ).excludingEmails(hiddenUsageEmails)
+            merged = baseSnapshot.merging(gemini).excludingEmails(hiddenUsageEmails)
         } else {
-            merged = nil
+            merged = UsageSnapshot(generatedAt: gemini.fetchedAt, reports: [gemini])
+                .excludingEmails(hiddenUsageEmails)
         }
         let changed = merged != snapshot
         snapshot = merged

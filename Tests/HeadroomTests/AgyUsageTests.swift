@@ -22,8 +22,8 @@ struct AgyUsageTests {
         #expect(report.provider == "google-antigravity")
         #expect(report.metadata?.source == "agy /usage")
         #expect(report.unavailableReason == nil)
-        // The disabled 3p-5h bucket is dropped; three live buckets remain.
-        #expect(report.limits.count == 3)
+        // The disabled 3p-5h bucket and the whole Claude and GPT pool are dropped.
+        #expect(report.limits.count == 2)
 
         let gemini = report.displayLimits
         #expect(gemini.map { Format.limitLabel($0) } == ["Gemini (5 Hour)", "Gemini (Weekly)"])
@@ -39,27 +39,31 @@ struct AgyUsageTests {
         #expect(report.metadata?.limitReached == false)
     }
 
-    @Test func listsClaudeAndGptPoolInPopoverOnly() throws {
+    @Test func ignoresTheClaudeAndGptPoolEntirely() throws {
         let fetchedAt = try iso("2026-12-01T08:17:00Z")
         let report = try AgyUsage.decodeReport(try recorded(), fetchedAt: fetchedAt)
 
-        let listed = report.popoverLimits
-        #expect(listed.map { Format.limitLabel($0) } == [
-            "Gemini (5 Hour)", "Gemini (Weekly)", "Claude and GPT (Weekly)",
-        ])
-        let thirdParty = try #require(listed.last)
-        #expect(Format.remainingPercent(thirdParty.amount) == 0)
-        #expect(thirdParty.isExhausted)
-        #expect(thirdParty.resetsAt == (try iso("2026-12-05T17:06:31Z")))
+        // The recording has an exhausted Claude and GPT weekly pool; none of it is shown or counted.
+        #expect(report.limits.count == 2)
+        #expect(report.popoverLimits.map { Format.limitLabel($0) } == ["Gemini (5 Hour)", "Gemini (Weekly)"])
+        #expect(report.limits.allSatisfy { !$0.id.contains("3p") && !$0.label.contains("Claude") })
+        #expect(report.metadata?.limitReached == false)
 
-        // A spent Claude/GPT pool must not drag the menu bar, the tooltip or Calendar.
         let snapshot = UsageSnapshot(generatedAt: report.fetchedAt, reports: [report])
         #expect(snapshot.tightest?.1.id == "google-antigravity:gemini:default:gemini-5h")
         #expect(snapshot.groupedProviders.first?.minRemaining ?? 0 > 0.99)
-        #expect(!Format.tooltip(for: snapshot).contains("Claude"))
+        #expect(Format.tooltip(for: snapshot) == "Gemini: Gemini (5 Hour) 100% · Gemini (Weekly) 100%")
         let plan = CalendarResetPlan(snapshot: snapshot, now: fetchedAt)
         #expect(plan.entries.map(\.title) == ["Gemini — Gemini (Weekly) resets"])
         #expect(plan.entries.first?.date == (try iso("2026-12-08T08:16:59Z")))
+
+        // A payload with only the Claude and GPT pool has nothing to show.
+        let only3p = Data(#"""
+        {"status":"SUCCESS","command":{"name":"usage","data":{"groups":[
+          {"name":"Claude and GPT models","buckets":[{"id":"3p-weekly","window":"weekly","remaining_fraction":0.5,"reset_time":"2026-12-05T17:06:31Z"}]}
+        ]}}}
+        """#.utf8)
+        #expect(throws: AgyUsageError.self) { try AgyUsage.decodeReport(only3p, fetchedAt: fetchedAt) }
     }
 
     @Test func exhaustedGeminiWeeklyReadsZeroWithItsReset() throws {
@@ -134,23 +138,121 @@ struct AgyUsageTests {
         #expect(CalendarResetPlan(snapshot: snapshot, now: now).entries.isEmpty)
     }
 
-    @Test func asksAgyAgainOnceAWindowHasReset() throws {
+    // MARK: On-demand readings
+
+    @Test func aReadingIsCurrentForFifteenMinutesAndUntilAnyWindowResets() throws {
         let fetchedAt = try iso("2026-12-01T08:17:00Z")
         let report = try AgyUsage.decodeReport(try recorded(), fetchedAt: fetchedAt)
 
-        #expect(!AgyUsage.needsRefresh(report, now: try iso("2026-12-01T13:16:00Z")))
-        // The 5-hour window resets at 13:16:59; a short grace avoids racing the server.
-        #expect(!AgyUsage.needsRefresh(report, now: try iso("2026-12-01T13:17:05Z")))
-        #expect(AgyUsage.needsRefresh(report, now: try iso("2026-12-01T13:17:30Z")))
+        #expect(!AgyUsage.isStale(report, now: try iso("2026-12-01T08:31:00Z")))
+        #expect(AgyUsage.isStale(report, now: try iso("2026-12-01T08:32:30Z")))
 
-        // A report taken after that reset describes the new window.
-        let later = try AgyUsage.decodeReport(try recorded(), fetchedAt: try iso("2026-12-01T13:30:00Z"))
-        #expect(!AgyUsage.needsRefresh(later, now: try iso("2026-12-01T13:31:00Z")))
+        // Taken just before the 5-hour window resets at 13:16:59: stale once it has.
+        let nearReset = try AgyUsage.decodeReport(try recorded(), fetchedAt: try iso("2026-12-01T13:10:00Z"))
+        #expect(!AgyUsage.isStale(nearReset, now: try iso("2026-12-01T13:16:00Z")))
+        #expect(AgyUsage.isStale(nearReset, now: try iso("2026-12-01T13:17:00Z")))
 
-        #expect(!AgyUsage.needsRefresh(AgyUsage.unavailableReport(reason: "x", fetchedAt: fetchedAt), now: .distantFuture))
+        // Placeholders and failures carry no numbers, so there is nothing to go stale.
+        #expect(!AgyUsage.isStale(AgyUsage.awaitingReadReport(), now: .distantFuture))
+        #expect(!AgyUsage.isStale(AgyUsage.unavailableReport(reason: "x", fetchedAt: fetchedAt), now: .distantFuture))
     }
 
-    @Test func mergesWithOmpSnapshotAndReplacesPreviousRead() throws {
+    @Test func aStaleReadingIsListedWithItsAgeButNeverDrivesTheMarkTooltipOrCalendar() throws {
+        let fetchedAt = try iso("2026-12-01T08:17:00Z")
+        let reading = try AgyUsage.decodeReport(try recorded(), fetchedAt: fetchedAt)
+
+        let fresh = AgyUsage.presenting(reading, now: try iso("2026-12-01T08:29:00Z"))
+        #expect(fresh.stale == nil)
+        #expect(Format.readingCaption(fresh, now: try iso("2026-12-01T08:29:00Z")) == "read 12 min ago")
+        #expect(fresh.displayLimits.count == 2)
+
+        let later = try iso("2026-12-01T11:22:00Z")
+        let stale = AgyUsage.presenting(reading, now: later)
+        #expect(stale.stale == true)
+        #expect(stale.displayLimits.isEmpty)
+        #expect(stale.popoverLimits.map { Format.limitLabel($0) } == ["Gemini (5 Hour)", "Gemini (Weekly)"])
+        #expect(Format.readingCaption(stale, now: later) == "read 3 h 5 min ago · out of date, click refresh")
+
+        let snapshot = UsageSnapshot(generatedAt: stale.fetchedAt, reports: [stale])
+        #expect(snapshot.tightest == nil)
+        #expect(Format.tooltip(for: snapshot) == "Gemini: not current")
+        #expect(CalendarResetPlan(snapshot: snapshot, now: later).entries.isEmpty)
+    }
+
+    @Test func beforeTheFirstReadingItAsksTheOwnerToClickRefresh() throws {
+        let placeholder = AgyUsage.awaitingReadReport()
+        #expect(placeholder.limits.isEmpty)
+        #expect(Format.readingCaption(placeholder) == "Click refresh to read Gemini usage")
+
+        let snapshot = UsageSnapshot(generatedAt: 0, reports: [placeholder])
+        #expect(snapshot.tightest == nil)
+        #expect(Format.tooltip(for: snapshot) == "Gemini: not read yet")
+    }
+
+    @Test func readAgeIsPlainLanguage() throws {
+        let t = try iso("2026-12-01T08:00:00Z")
+        #expect(Format.readAge(t, now: t.addingTimeInterval(20)) == "just now")
+        #expect(Format.readAge(t, now: t.addingTimeInterval(12 * 60 + 5)) == "12 min ago")
+        #expect(Format.readAge(t, now: t.addingTimeInterval(3 * 3600)) == "3 h ago")
+        #expect(Format.readAge(t, now: t.addingTimeInterval(2 * 86_400 + 3600)) == "2 d ago")
+    }
+
+    @Test func aFailedReadKeepsThePreviousReadingUnderTheReason() throws {
+        let fetchedAt = try iso("2026-12-01T08:17:00Z")
+        let reading = try AgyUsage.decodeReport(try recorded(), fetchedAt: fetchedAt)
+        let failedAt = try iso("2026-12-01T09:00:00Z")
+
+        let kept = AgyUsage.failedReport(reason: "timed out", previous: reading, failedAt: failedAt)
+        #expect(kept.unavailableReason == "timed out")
+        #expect(kept.limits == reading.limits)
+        #expect(kept.fetchedAt == reading.fetchedAt)   // still dated by when it was really read
+
+        let none = AgyUsage.failedReport(reason: "timed out", previous: nil, failedAt: failedAt)
+        #expect(none.limits.isEmpty)
+        #expect(none.unavailableReason == "timed out")
+        let afterPlaceholder = AgyUsage.failedReport(reason: "x", previous: AgyUsage.awaitingReadReport(), failedAt: failedAt)
+        #expect(afterPlaceholder.limits.isEmpty)
+    }
+
+    @Test func opensReadOnlyWhenNothingWasReadRecentlyAndTheReadingIsMissingOrOld() throws {
+        let reading = try AgyUsage.decodeReport(try recorded(), fetchedAt: try iso("2026-12-01T08:17:00Z"))
+        let t = { (s: String) throws -> Date in try iso(s) }
+
+        // Nothing read yet.
+        #expect(AgyUsage.isDueOnOpen(nil, lastAttempt: nil, now: try t("2026-12-01T08:20:00Z")))
+        #expect(AgyUsage.isDueOnOpen(AgyUsage.awaitingReadReport(), lastAttempt: nil, now: try t("2026-12-01T08:20:00Z")))
+        // Current reading: no.
+        #expect(!AgyUsage.isDueOnOpen(reading, lastAttempt: nil, now: try t("2026-12-01T08:30:00Z")))
+        // Older than 15 minutes: yes, but not if a read (even a failed one) just happened.
+        #expect(AgyUsage.isDueOnOpen(reading, lastAttempt: nil, now: try t("2026-12-01T08:40:00Z")))
+        #expect(!AgyUsage.isDueOnOpen(reading, lastAttempt: try t("2026-12-01T08:38:00Z"), now: try t("2026-12-01T08:40:00Z")))
+        #expect(AgyUsage.isDueOnOpen(reading, lastAttempt: try t("2026-12-01T08:20:00Z"), now: try t("2026-12-01T08:40:00Z")))
+    }
+
+    @Test func lastReadingSurvivesARelaunchAsQuotaNumbersOnly() throws {
+        let reading = try AgyUsage.decodeReport(try recorded(), fetchedAt: try iso("2026-12-01T08:17:00Z"))
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("headroom-reading-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: url) }
+
+        AgyUsage.saveReading(reading, to: url)
+        let loaded = try #require(AgyUsage.loadReading(from: url))
+        #expect(loaded.limits == reading.limits)
+        #expect(loaded.fetchedAt == reading.fetchedAt)
+
+        // The file holds only the report: no tokens, e-mail or account identifiers exist in it to leak.
+        let text = try String(contentsOf: url, encoding: .utf8)
+        #expect(!text.contains("@"))
+        #expect(!text.lowercased().contains("token"))
+
+        // A failed read or placeholder is never saved over a good reading.
+        AgyUsage.saveReading(AgyUsage.failedReport(reason: "x", previous: reading, failedAt: Date()), to: url)
+        AgyUsage.saveReading(AgyUsage.awaitingReadReport(), to: url)
+        #expect(AgyUsage.loadReading(from: url)?.fetchedAt == reading.fetchedAt)
+        #expect(AgyUsage.loadReading(from: URL(fileURLWithPath: "/nonexistent/x.json")) == nil)
+    }
+
+    @Test func mergesWithOmpSnapshotWithoutMakingItLookFresher() throws {
         let base = try UsageSnapshot.decode(Data(#"""
         {"generatedAt":1000,"reports":[
           {"provider":"anthropic","fetchedAt":1000,"limits":[
@@ -161,14 +263,11 @@ struct AgyUsageTests {
         let first = try AgyUsage.decodeReport(try recorded(), fetchedAt: try iso("2026-12-01T08:17:00Z"))
         let second = try AgyUsage.decodeReport(try recorded(), fetchedAt: try iso("2026-12-01T08:32:00Z"))
 
-        let merged = base.merging(first).merging(second)
+        let merged = base.merging(AgyUsage.awaitingReadReport()).merging(first).merging(second)
         #expect(merged.reports.count == 2)
         #expect(merged.reports.filter { $0.provider == "google-antigravity" }.first?.fetchedAt == second.fetchedAt)
-
-        // An unavailable read replaces the numbers, so a failed refresh never leaves stale ones on screen.
-        let failed = AgyUsage.unavailableReport(reason: "timed out", fetchedAt: try iso("2026-12-01T08:47:00Z"))
-        let afterFailure = merged.merging(failed)
-        #expect(afterFailure.reports.filter { $0.provider == "google-antigravity" }.first?.limits.isEmpty == true)
+        // The omp snapshot's age is not reset by a Gemini reading.
+        #expect(merged.generatedAt == 1000)
     }
 
     // MARK: Running the CLI
@@ -186,7 +285,7 @@ struct AgyUsageTests {
     @Test func runsAgyWithTheUsageCommandAndNoSecretsInTheEnvironment() throws {
         setenv("GEMINI_API_KEY", "must-not-leak", 1)
         defer { unsetenv("GEMINI_API_KEY") }
-        let fixture = try Bundle.module.url(forResource: "agy-usage", withExtension: "json").map(\.path) ?? ""
+        let fixture = Bundle.module.url(forResource: "agy-usage", withExtension: "json").map(\.path) ?? ""
         let agy = try script(#"""
         [ "$1" = "-p" ] && [ "$2" = "/usage" ] && [ "$3" = "--output-format" ] && [ "$4" = "json" ] || { echo "bad args: $*" >&2; exit 64; }
         [ -z "$GEMINI_API_KEY" ] || { echo "leaked key" >&2; exit 65; }
@@ -196,7 +295,7 @@ struct AgyUsageTests {
 
         let data = try AgyUsageFetcher.fetchJSON(agy: agy, timeout: 10)
         let report = try AgyUsage.decodeReport(data, fetchedAt: Date())
-        #expect(report.popoverLimits.count == 3)
+        #expect(report.popoverLimits.count == 2)
     }
 
     @Test func reportsFailuresWithTheirReason() throws {

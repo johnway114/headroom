@@ -75,13 +75,13 @@ struct UsagePopoverView: View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
                 Button {
-                    Task { await store.refresh(force: true) }
+                    Task { await store.refreshAll() }
                 } label: {
                     Image(systemName: "arrow.clockwise")
                 }
-                .accessibilityLabel(store.isRefreshing ? "Refreshing" : "Refresh")
-                .help("Refresh usage")
-                .disabled(store.isRefreshing)
+                .accessibilityLabel(store.isRefreshing || store.isReadingGemini ? "Refreshing" : "Refresh")
+                .help("Refresh usage, and read Gemini usage with Google's agy CLI")
+                .disabled(store.isRefreshing || store.isReadingGemini)
                 Spacer(minLength: 0)
                 Button {
                     NSApplication.shared.terminate(nil)
@@ -103,6 +103,13 @@ struct UsagePopoverView: View {
                         .toggleStyle(.checkbox)
                         .fixedSize()
                 }
+                Spacer(minLength: 0)
+            }
+            HStack(spacing: 12) {
+                Toggle("Read Gemini on open", isOn: readGeminiOnOpenBinding)
+                    .toggleStyle(.checkbox)
+                    .fixedSize()
+                    .help("Off by default. When on, opening this popover runs Google's agy once to read Gemini usage if the last reading is older than 15 minutes. Otherwise Gemini is read only when you click refresh.")
                 Spacer(minLength: 0)
             }
             if let error = store.calendarError {
@@ -130,11 +137,17 @@ struct UsagePopoverView: View {
             set: { store.stayAwake = $0 }
         )
     }
+    private var readGeminiOnOpenBinding: Binding<Bool> {
+        Binding(
+            get: { store.readGeminiOnOpen },
+            set: { store.readGeminiOnOpen = $0 }
+        )
+    }
 
 
     private var statusCaption: String {
-        if store.isRefreshing { return "updating" }
-        if let snapshot = store.snapshot {
+        if store.isRefreshing || store.isReadingGemini { return "updating" }
+        if let snapshot = store.snapshot, snapshot.generatedAt > 0 {
             return Format.age(snapshot.generatedDate, now: store.clock)
         }
         return ""
@@ -166,11 +179,25 @@ private struct ProviderSection: View {
                 MultiAccountLimits(group: group, now: now)
             } else {
                 ForEach(group.reports) { report in
+                    if report.awaitingRead == true, let prompt = Format.readingCaption(report, now: now) {
+                        Text(prompt)
+                            .font(.system(size: 12))
+                            .foregroundStyle(Palette.mute)
+                    }
                     if let reason = report.unavailableReason {
-                        UnavailableRow(reason: reason)
+                        UnavailableRow(
+                            title: report.limits.isEmpty ? "Not available" : "Last read failed",
+                            reason: reason
+                        )
                     }
                     ForEach(report.popoverLimits) { limit in
                         LimitRow(limit: limit, now: now)
+                            .opacity(report.stale == true ? 0.5 : 1)
+                    }
+                    if report.awaitingRead != true, let age = Format.readingCaption(report, now: now) {
+                        Text(age)
+                            .font(.system(size: 10))
+                            .foregroundStyle(report.stale == true ? Palette.spent : Palette.mute)
                     }
                     if let count = report.resetCredits?.availableCount, count > 0 {
                         Text(count == 1 ? "1 saved reset" : "\(count) saved resets")
@@ -266,13 +293,14 @@ private struct MultiAccountLimits: View {
     }
 }
 
-/// Shown in place of a usage row when a source cannot be read: never a number that might be wrong.
+/// Shown when a source cannot be read: never a number that might be wrong.
 private struct UnavailableRow: View {
+    let title: String
     let reason: String
 
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
-            Text("Not available")
+            Text(title)
                 .font(.system(size: 12))
                 .foregroundStyle(Palette.ink)
             Text(reason)

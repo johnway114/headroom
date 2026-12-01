@@ -92,7 +92,32 @@ public enum AgyUsage {
         )
     }
 
-    /// Report shown instead of numbers when `agy` cannot be read: no limits, a reason.
+    // MARK: On-demand readings
+    //
+    // Headroom never runs `agy` by itself: a reading is taken only when the owner asks for
+    // one (refresh button, or opening the popover if they enabled that). Between readings
+    // the last one stays on screen with its age and is never presented as current.
+
+    /// How long a reading counts as current for the menu bar mark and Calendar.
+    public static let currentFor: TimeInterval = 15 * 60
+
+    /// Placeholder before the first reading.
+    public static func awaitingReadReport() -> ProviderReport {
+        var report = ProviderReport(provider: providerID, fetchedAt: 0, metadata: ProviderMetadata(source: source))
+        report.awaitingRead = true
+        return report
+    }
+
+    /// What to show after a failed read: the reason, over the previous reading when there is one.
+    public static func failedReport(reason: String, previous: ProviderReport?, failedAt: Date) -> ProviderReport {
+        if var previous, !previous.limits.isEmpty {
+            previous.unavailableReason = reason
+            return previous
+        }
+        return unavailableReport(reason: reason, fetchedAt: failedAt)
+    }
+
+    /// Report with no limits and a reason: shown as "Not available", never as a number.
     public static func unavailableReport(reason: String, fetchedAt: Date) -> ProviderReport {
         ProviderReport(
             provider: providerID,
@@ -102,14 +127,50 @@ public enum AgyUsage {
         )
     }
 
-    /// True once a window reported by `report` has reset since the report was taken, so the
-    /// numbers on screen describe a window that no longer exists. Headroom then asks `agy`
-    /// again instead of guessing the new remaining share.
-    public static func needsRefresh(_ report: ProviderReport, now: Date, grace: TimeInterval = 15) -> Bool {
-        report.limits.contains { limit in
+    /// A reading is stale once it is older than `currentFor`, or once any window it reports
+    /// has reset (its numbers then describe a window that no longer exists).
+    public static func isStale(_ report: ProviderReport, now: Date) -> Bool {
+        guard !report.limits.isEmpty else { return false }
+        if now.timeIntervalSince(report.fetchedDate) > currentFor { return true }
+        return report.limits.contains { limit in
             guard let reset = limit.resetsAt else { return false }
-            return report.fetchedDate < reset && now >= reset.addingTimeInterval(grace)
+            return reset <= now
         }
+    }
+
+    /// The report as it should be displayed at `now`, flagged stale when it is not current.
+    public static func presenting(_ report: ProviderReport, now: Date) -> ProviderReport {
+        var shown = report
+        shown.stale = isStale(report, now: now) ? true : nil
+        return shown
+    }
+
+    /// Whether opening the popover should read again: the reading is missing or older than
+    /// `currentFor`, and no read (even a failed one) was attempted in that time. Only
+    /// consulted when the owner enabled reading on open.
+    public static func isDueOnOpen(_ report: ProviderReport?, lastAttempt: Date?, now: Date) -> Bool {
+        if let lastAttempt, now.timeIntervalSince(lastAttempt) <= currentFor { return false }
+        guard let report, report.awaitingRead != true, !report.limits.isEmpty else { return true }
+        return isStale(report, now: now)
+    }
+
+    /// Headroom's own copy of the last good reading (quota numbers only), so a relaunch
+    /// still shows it with its age.
+    public static func saveReading(_ report: ProviderReport, to url: URL) {
+        guard !report.limits.isEmpty, report.unavailableReason == nil else { return }
+        var stored = report
+        stored.stale = nil
+        if let data = try? JSONEncoder().encode(stored) {
+            try? data.write(to: url, options: .atomic)
+        }
+    }
+
+    public static func loadReading(from url: URL) -> ProviderReport? {
+        guard let data = try? Data(contentsOf: url),
+              let report = try? JSONDecoder().decode(ProviderReport.self, from: data),
+              report.provider == providerID, !report.limits.isEmpty
+        else { return nil }
+        return report
     }
 
     // MARK: Limits
@@ -122,15 +183,15 @@ public enum AgyUsage {
         let remaining = max(0, min(1, raw))
         let used = 1 - remaining
         let (windowID, windowLabel, durationMs) = parseWindow(bucket.window ?? id)
-        // Bucket ids are `<pool>-<window>`; `3p` is the Claude and GPT pool.
+        // Bucket ids are `<pool>-<window>`. `3p` is the Claude and GPT pool, which Headroom
+        // does not show: only the Gemini pool is read.
         let pool = id.lowercased().split(separator: "-").first.map(String.init) ?? id.lowercased()
-        let thirdParty = pool == "3p"
+        guard pool != "3p" else { return nil }
         return UsageLimit(
             id: "\(providerID):\(pool):default:\(id)",
             label: "Usage (\(groupName))",
             scope: LimitScope(
                 provider: providerID,
-                tier: thirdParty ? "third-party" : nil,
                 windowId: windowID,
                 shared: true
             ),

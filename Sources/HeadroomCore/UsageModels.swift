@@ -73,7 +73,6 @@ public struct UsageSnapshot: Codable, Sendable, Hashable {
         } else {
             merged.reports.append(supplemental)
         }
-        merged.generatedAt = max(merged.generatedAt, supplemental.fetchedAt)
         return merged
     }
 
@@ -156,9 +155,14 @@ public struct ProviderReport: Codable, Sendable, Hashable, Identifiable {
     public var limits: [UsageLimit]
     public var resetCredits: ResetCredits?
     public var metadata: ProviderMetadata?
-    /// Set instead of limits when the source could not be read. The popover shows
-    /// "Not available" with this reason rather than a number that might be wrong.
+    /// Set when the source could not be read. With no limits the popover shows
+    /// "Not available" and this reason; with a previous reading it shows the reason above it.
     public var unavailableReason: String?
+    /// True for an on-demand reading (Antigravity) that is too old, or describes a window
+    /// that has since reset. Shown with its age but never treated as current.
+    public var stale: Bool?
+    /// True for the placeholder shown before the first on-demand reading.
+    public var awaitingRead: Bool?
 
     public var id: String {
         let account = metadata?.accountId ?? metadata?.email ?? ""
@@ -186,17 +190,17 @@ public struct ProviderReport: Codable, Sendable, Hashable, Identifiable {
     }
 
     /// Limits that drive the menu bar mark, ordering, tooltip and Calendar reset events.
+    /// A stale on-demand reading (see `stale`) contributes none: it is not current.
     public var displayLimits: [UsageLimit] {
-        Self.sorted(Self.visibleLimits(in: limits, provider: provider))
+        if stale == true { return [] }
+        return Self.sorted(Self.visibleLimits(in: limits, provider: provider))
     }
 
-    /// Limits the popover lists. Equal to `displayLimits`, except that Antigravity's
-    /// Claude and GPT quota pool is listed after the Gemini pool, as the Antigravity app
-    /// does, without ever counting toward the menu bar mark or Calendar.
+    /// Limits the popover lists. Equal to `displayLimits`, except that a stale on-demand
+    /// Antigravity reading is still listed (dimmed, with its age) instead of vanishing.
     public var popoverLimits: [UsageLimit] {
         guard provider == "google-antigravity" else { return displayLimits }
-        let thirdParty = Self.sorted(limits.filter(Self.isAntigravityThirdParty))
-        return displayLimits + thirdParty
+        return Self.sorted(Self.visibleLimits(in: limits, provider: provider))
     }
 
     private static func sorted(_ limits: [UsageLimit]) -> [UsageLimit] {
