@@ -68,19 +68,19 @@ either a plain email (to exclude across all providers) or prefix it with the pro
 
 ### Gemini (Google Antigravity) quota
 
-Gemini quota comes from Google's own Antigravity CLI, not from `omp`, and **only when you ask**. Headroom never runs `agy` at launch, on its 15-minute timer, on wake, or when a window resets. It runs when you click the refresh button in the popover, and, if you turn on **Read Gemini on open** (off by default; `defaults write com.johnconway.headroom readGeminiOnOpen -bool true`), when you click the menu bar item to open the popover and the last reading is older than 15 minutes. A read runs
+Gemini quota comes from Google's own Antigravity CLI, not from `omp`, and refreshes automatically alongside `omp` — at launch, every 15 minutes, when you open the popover, when you click refresh, and when a reported window resets. Each refresh runs
 
 ```sh
 agy -p "/usage" --output-format json --log-file /dev/null
 ```
 
-which prints the account's live quota, the same figures `/usage` shows inside `agy`. The command starts no model turn (`num_turns: 0`, zero tokens), so reading it never spends plan quota. Headroom does not read, copy or send Antigravity's sign-in tokens, and does not call Google's servers itself; `agy` is Google's unmodified CLI run through its supported print mode, which Antigravity's terms allow. The child process gets a minimal environment, so no API keys are passed on.
+which prints the account's live quota, the same figures `/usage` shows inside `agy`. The command starts no model turn (`num_turns: 0`, zero tokens), so reading it never spends plan quota. Headroom does not read, copy or send Antigravity's sign-in tokens, and does not call Google's servers itself; `agy` is Google's unmodified CLI run through its supported print mode. The child process gets a minimal environment, so no API keys are passed on.
 
 Only the Gemini pool is shown: **Gemini (5 Hour)** and **Gemini (Weekly)**, as remaining percent with reset time, like the Anthropic rows. The Claude and GPT pool that `/usage` also lists is ignored entirely. A window the CLI marks disabled (a 5-hour window while the weekly limit is spent) is left out.
 
-Between reads the last reading stays in the popover with its age ("read 12 min ago", also kept across relaunches in `~/Library/Caches/com.johnconway.headroom/gemini-reading.json`, quota numbers only). A reading older than 15 minutes, or one whose window has since reset, is dimmed and marked "out of date, click refresh", and stops counting toward the menu bar mark, tooltip and Calendar. Before the first read the section says "Click refresh to read Gemini usage".
+The last good reading is cached across relaunches in `~/Library/Caches/com.johnconway.headroom/gemini-reading.json` (quota numbers only). If a reading goes past 20 minutes without a refresh (for example, while the Mac is asleep or offline) or a window resets before the next read returns, it is dimmed, labeled with its age, and excluded from the menu bar mark, tooltip and Calendar until the next successful fetch.
 
-If `agy` is missing, signed out, slow or prints something unexpected, the Gemini section reads **Not available** with the reason (or "Last read failed" above the previous reading, with its age). It looks for `agy` in `~/.local/bin`, Homebrew, or a login shell `PATH`; point it at a specific binary with:
+If `agy` is missing, signed out, slow or prints something unexpected, the Gemini section reads **Not available** with the reason (or "Last read failed" above the previous reading). It looks for `agy` in `~/.local/bin`, Homebrew, or a login shell `PATH`; point it at a specific binary with:
 
 ```sh
 defaults write com.johnconway.headroom agyPath /path/to/agy

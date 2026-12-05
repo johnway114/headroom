@@ -75,12 +75,12 @@ struct UsagePopoverView: View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
                 Button {
-                    Task { await store.refreshAll() }
+                    Task { await store.refresh(force: true) }
                 } label: {
                     Image(systemName: "arrow.clockwise")
                 }
                 .accessibilityLabel(store.isRefreshing || store.isReadingGemini ? "Refreshing" : "Refresh")
-                .help("Refresh usage, and read Gemini usage with Google's agy CLI")
+                .help("Refresh usage")
                 .disabled(store.isRefreshing || store.isReadingGemini)
                 Spacer(minLength: 0)
                 Button {
@@ -103,13 +103,6 @@ struct UsagePopoverView: View {
                         .toggleStyle(.checkbox)
                         .fixedSize()
                 }
-                Spacer(minLength: 0)
-            }
-            HStack(spacing: 12) {
-                Toggle("Read Gemini on open", isOn: readGeminiOnOpenBinding)
-                    .toggleStyle(.checkbox)
-                    .fixedSize()
-                    .help("Off by default. When on, opening this popover runs Google's agy once to read Gemini usage if the last reading is older than 15 minutes. Otherwise Gemini is read only when you click refresh.")
                 Spacer(minLength: 0)
             }
             if let error = store.calendarError {
@@ -135,12 +128,6 @@ struct UsagePopoverView: View {
         Binding(
             get: { store.stayAwake },
             set: { store.stayAwake = $0 }
-        )
-    }
-    private var readGeminiOnOpenBinding: Binding<Bool> {
-        Binding(
-            get: { store.readGeminiOnOpen },
-            set: { store.readGeminiOnOpen = $0 }
         )
     }
 
@@ -179,11 +166,6 @@ private struct ProviderSection: View {
                 MultiAccountLimits(group: group, now: now)
             } else {
                 ForEach(group.reports) { report in
-                    if report.awaitingRead == true, let prompt = Format.readingCaption(report, now: now) {
-                        Text(prompt)
-                            .font(.system(size: 12))
-                            .foregroundStyle(Palette.mute)
-                    }
                     if let reason = report.unavailableReason {
                         UnavailableRow(
                             title: report.limits.isEmpty ? "Not available" : "Last read failed",
@@ -194,10 +176,10 @@ private struct ProviderSection: View {
                         LimitRow(limit: limit, now: now)
                             .opacity(report.stale == true ? 0.5 : 1)
                     }
-                    if report.awaitingRead != true, let age = Format.readingCaption(report, now: now) {
+                    if let age = Format.readingCaption(report, now: now) {
                         Text(age)
                             .font(.system(size: 10))
-                            .foregroundStyle(report.stale == true ? Palette.spent : Palette.mute)
+                            .foregroundStyle(Palette.spent)
                     }
                     if let count = report.resetCredits?.availableCount, count > 0 {
                         Text(count == 1 ? "1 saved reset" : "\(count) saved resets")

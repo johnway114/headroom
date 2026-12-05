@@ -124,13 +124,14 @@ public enum Format {
         return "\(minutes / (24 * 60)) d ago"
     }
 
-    /// Line shown with an on-demand reading, or nil when the report is not one.
-    /// Never reads as current: a reading carries its age, and a stale one says so.
+    /// Line shown under an Antigravity reading only when it is out of date.
+    /// Current readings share the popover header timestamp like every other provider.
     public static func readingCaption(_ report: ProviderReport, now: Date = Date()) -> String? {
-        if report.awaitingRead == true { return "Click refresh to read Gemini usage" }
-        guard report.metadata?.source == AgyUsage.source, !report.limits.isEmpty else { return nil }
-        let age = "read \(readAge(report.fetchedDate, now: now))"
-        return report.stale == true ? "\(age) · out of date, click refresh" : age
+        guard report.metadata?.source == AgyUsage.source,
+              report.stale == true,
+              !report.limits.isEmpty
+        else { return nil }
+        return "read \(readAge(report.fetchedDate, now: now)) · out of date"
     }
 
     public static func tooltip(for snapshot: UsageSnapshot, now: Date = Date()) -> String {
@@ -147,8 +148,6 @@ public enum Format {
             if bits.isEmpty {
                 if group.reports.contains(where: { $0.stale == true }) {
                     bits = ["not current"]
-                } else if group.reports.contains(where: { $0.awaitingRead == true }) {
-                    bits = ["not read yet"]
                 } else if group.reports.contains(where: { $0.unavailableReason != nil }) {
                     bits = ["not available"]
                 }

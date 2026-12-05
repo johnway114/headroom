@@ -92,21 +92,19 @@ public enum AgyUsage {
         )
     }
 
-    // MARK: On-demand readings
+    // MARK: Automatic polling & freshness
     //
-    // Headroom never runs `agy` by itself: a reading is taken only when the owner asks for
-    // one (refresh button, or opening the popover if they enabled that). Between readings
-    // the last one stays on screen with its age and is never presented as current.
+    // Headroom refreshes Gemini alongside omp (at launch, every 15 minutes, when the
+    // popover opens, on manual refresh, and when a reported window resets). Between polls
+    // the last reading stays cached; if a fetch fails or the Mac wakes after a gap, an
+    // expired reading stays visible (dimmed) without driving the menu bar or Calendar.
 
-    /// How long a reading counts as current for the menu bar mark and Calendar.
-    public static let currentFor: TimeInterval = 15 * 60
+    /// How long a reading counts as current (15-minute poll interval plus a 5-minute margin
+    /// so macOS timer coalescing never flashes a healthy reading as stale).
+    public static let currentFor: TimeInterval = 20 * 60
 
-    /// Placeholder before the first reading.
-    public static func awaitingReadReport() -> ProviderReport {
-        var report = ProviderReport(provider: providerID, fetchedAt: 0, metadata: ProviderMetadata(source: source))
-        report.awaitingRead = true
-        return report
-    }
+    /// Minimum gap between automatic window-reset retries so a failing CLI never loops.
+    public static let resetRetryCooldown: TimeInterval = 60
 
     /// What to show after a failed read: the reason, over the previous reading when there is one.
     public static func failedReport(reason: String, previous: ProviderReport?, failedAt: Date) -> ProviderReport {
@@ -132,10 +130,26 @@ public enum AgyUsage {
     public static func isStale(_ report: ProviderReport, now: Date) -> Bool {
         guard !report.limits.isEmpty else { return false }
         if now.timeIntervalSince(report.fetchedDate) > currentFor { return true }
-        return report.limits.contains { limit in
+        return hasElapsedWindow(report, now: now)
+    }
+
+    /// True once any reported window's reset time has passed.
+    public static func hasElapsedWindow(_ report: ProviderReport, now: Date) -> Bool {
+        report.limits.contains { limit in
             guard let reset = limit.resetsAt else { return false }
             return reset <= now
         }
+    }
+
+    /// Whether the 30-second tick should re-read `agy` because a reported window just reset.
+    public static func needsResetRefresh(_ report: ProviderReport?, lastAttempt: Date?, now: Date) -> Bool {
+        guard let report, !report.limits.isEmpty, hasElapsedWindow(report, now: now) else {
+            return false
+        }
+        if let lastAttempt, now.timeIntervalSince(lastAttempt) < resetRetryCooldown {
+            return false
+        }
+        return true
     }
 
     /// The report as it should be displayed at `now`, flagged stale when it is not current.
@@ -143,15 +157,6 @@ public enum AgyUsage {
         var shown = report
         shown.stale = isStale(report, now: now) ? true : nil
         return shown
-    }
-
-    /// Whether opening the popover should read again: the reading is missing or older than
-    /// `currentFor`, and no read (even a failed one) was attempted in that time. Only
-    /// consulted when the owner enabled reading on open.
-    public static func isDueOnOpen(_ report: ProviderReport?, lastAttempt: Date?, now: Date) -> Bool {
-        if let lastAttempt, now.timeIntervalSince(lastAttempt) <= currentFor { return false }
-        guard let report, report.awaitingRead != true, !report.limits.isEmpty else { return true }
-        return isStale(report, now: now)
     }
 
     /// Headroom's own copy of the last good reading (quota numbers only), so a relaunch

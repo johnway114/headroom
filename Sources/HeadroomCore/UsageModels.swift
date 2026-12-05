@@ -158,11 +158,9 @@ public struct ProviderReport: Codable, Sendable, Hashable, Identifiable {
     /// Set when the source could not be read. With no limits the popover shows
     /// "Not available" and this reason; with a previous reading it shows the reason above it.
     public var unavailableReason: String?
-    /// True for an on-demand reading (Antigravity) that is too old, or describes a window
+    /// True for a cached Antigravity reading that is too old, or describes a window
     /// that has since reset. Shown with its age but never treated as current.
     public var stale: Bool?
-    /// True for the placeholder shown before the first on-demand reading.
-    public var awaitingRead: Bool?
 
     public var id: String {
         let account = metadata?.accountId ?? metadata?.email ?? ""
@@ -190,13 +188,13 @@ public struct ProviderReport: Codable, Sendable, Hashable, Identifiable {
     }
 
     /// Limits that drive the menu bar mark, ordering, tooltip and Calendar reset events.
-    /// A stale on-demand reading (see `stale`) contributes none: it is not current.
+    /// A stale reading (see `stale`) contributes none: it is not current.
     public var displayLimits: [UsageLimit] {
         if stale == true { return [] }
         return Self.sorted(Self.visibleLimits(in: limits, provider: provider))
     }
 
-    /// Limits the popover lists. Equal to `displayLimits`, except that a stale on-demand
+    /// Limits the popover lists. Equal to `displayLimits`, except that a stale cached
     /// Antigravity reading is still listed (dimmed, with its age) instead of vanishing.
     public var popoverLimits: [UsageLimit] {
         guard provider == "google-antigravity" else { return displayLimits }

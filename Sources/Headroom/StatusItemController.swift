@@ -89,7 +89,7 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
         }
     }
 
-    func showPopover(userOpened: Bool = false) {
+    func showPopover() {
         guard let button = statusItem.button else { return }
         if popover.isShown { return }
         NSApp.activate(ignoringOtherApps: true)
@@ -102,8 +102,6 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
         installOutsideClickMonitor()
 
         Task { await store.refresh(force: false) }
-        // `--open` at launch is not an owner click: only a click may start `agy`.
-        if userOpened { store.popoverOpened() }
     }
 
     /// Drops the popover out of the menu bar when the status item itself cannot be
@@ -165,7 +163,7 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
         if popover.isShown {
             popover.performClose(nil)
         } else {
-            showPopover(userOpened: true)
+            showPopover()
         }
     }
 

@@ -138,22 +138,21 @@ struct AgyUsageTests {
         #expect(CalendarResetPlan(snapshot: snapshot, now: now).entries.isEmpty)
     }
 
-    // MARK: On-demand readings
+    // MARK: Automatic polling & freshness
 
-    @Test func aReadingIsCurrentForFifteenMinutesAndUntilAnyWindowResets() throws {
+    @Test func aReadingIsCurrentForTwentyMinutesAndUntilAnyWindowResets() throws {
         let fetchedAt = try iso("2026-12-01T08:17:00Z")
         let report = try AgyUsage.decodeReport(try recorded(), fetchedAt: fetchedAt)
 
-        #expect(!AgyUsage.isStale(report, now: try iso("2026-12-01T08:31:00Z")))
-        #expect(AgyUsage.isStale(report, now: try iso("2026-12-01T08:32:30Z")))
+        #expect(!AgyUsage.isStale(report, now: try iso("2026-12-01T08:36:00Z")))
+        #expect(AgyUsage.isStale(report, now: try iso("2026-12-01T08:37:30Z")))
 
         // Taken just before the 5-hour window resets at 13:16:59: stale once it has.
         let nearReset = try AgyUsage.decodeReport(try recorded(), fetchedAt: try iso("2026-12-01T13:10:00Z"))
         #expect(!AgyUsage.isStale(nearReset, now: try iso("2026-12-01T13:16:00Z")))
         #expect(AgyUsage.isStale(nearReset, now: try iso("2026-12-01T13:17:00Z")))
 
-        // Placeholders and failures carry no numbers, so there is nothing to go stale.
-        #expect(!AgyUsage.isStale(AgyUsage.awaitingReadReport(), now: .distantFuture))
+        // Failures carry no numbers, so there is nothing to go stale.
         #expect(!AgyUsage.isStale(AgyUsage.unavailableReport(reason: "x", fetchedAt: fetchedAt), now: .distantFuture))
     }
 
@@ -163,7 +162,8 @@ struct AgyUsageTests {
 
         let fresh = AgyUsage.presenting(reading, now: try iso("2026-12-01T08:29:00Z"))
         #expect(fresh.stale == nil)
-        #expect(Format.readingCaption(fresh, now: try iso("2026-12-01T08:29:00Z")) == "read 12 min ago")
+        // Fresh readings share the popover header timestamp like every other provider.
+        #expect(Format.readingCaption(fresh, now: try iso("2026-12-01T08:29:00Z")) == nil)
         #expect(fresh.displayLimits.count == 2)
 
         let later = try iso("2026-12-01T11:22:00Z")
@@ -171,22 +171,12 @@ struct AgyUsageTests {
         #expect(stale.stale == true)
         #expect(stale.displayLimits.isEmpty)
         #expect(stale.popoverLimits.map { Format.limitLabel($0) } == ["Gemini (5 Hour)", "Gemini (Weekly)"])
-        #expect(Format.readingCaption(stale, now: later) == "read 3 h 5 min ago · out of date, click refresh")
+        #expect(Format.readingCaption(stale, now: later) == "read 3 h 5 min ago · out of date")
 
         let snapshot = UsageSnapshot(generatedAt: stale.fetchedAt, reports: [stale])
         #expect(snapshot.tightest == nil)
         #expect(Format.tooltip(for: snapshot) == "Gemini: not current")
         #expect(CalendarResetPlan(snapshot: snapshot, now: later).entries.isEmpty)
-    }
-
-    @Test func beforeTheFirstReadingItAsksTheOwnerToClickRefresh() throws {
-        let placeholder = AgyUsage.awaitingReadReport()
-        #expect(placeholder.limits.isEmpty)
-        #expect(Format.readingCaption(placeholder) == "Click refresh to read Gemini usage")
-
-        let snapshot = UsageSnapshot(generatedAt: 0, reports: [placeholder])
-        #expect(snapshot.tightest == nil)
-        #expect(Format.tooltip(for: snapshot) == "Gemini: not read yet")
     }
 
     @Test func readAgeIsPlainLanguage() throws {
@@ -210,23 +200,21 @@ struct AgyUsageTests {
         let none = AgyUsage.failedReport(reason: "timed out", previous: nil, failedAt: failedAt)
         #expect(none.limits.isEmpty)
         #expect(none.unavailableReason == "timed out")
-        let afterPlaceholder = AgyUsage.failedReport(reason: "x", previous: AgyUsage.awaitingReadReport(), failedAt: failedAt)
-        #expect(afterPlaceholder.limits.isEmpty)
     }
 
-    @Test func opensReadOnlyWhenNothingWasReadRecentlyAndTheReadingIsMissingOrOld() throws {
-        let reading = try AgyUsage.decodeReport(try recorded(), fetchedAt: try iso("2026-12-01T08:17:00Z"))
+    @Test func resetRefreshTriggersOnceWindowElapsesAndRespectsCooldown() throws {
+        let reading = try AgyUsage.decodeReport(try recorded(), fetchedAt: try iso("2026-12-01T13:10:00Z"))
         let t = { (s: String) throws -> Date in try iso(s) }
 
-        // Nothing read yet.
-        #expect(AgyUsage.isDueOnOpen(nil, lastAttempt: nil, now: try t("2026-12-01T08:20:00Z")))
-        #expect(AgyUsage.isDueOnOpen(AgyUsage.awaitingReadReport(), lastAttempt: nil, now: try t("2026-12-01T08:20:00Z")))
-        // Current reading: no.
-        #expect(!AgyUsage.isDueOnOpen(reading, lastAttempt: nil, now: try t("2026-12-01T08:30:00Z")))
-        // Older than 15 minutes: yes, but not if a read (even a failed one) just happened.
-        #expect(AgyUsage.isDueOnOpen(reading, lastAttempt: nil, now: try t("2026-12-01T08:40:00Z")))
-        #expect(!AgyUsage.isDueOnOpen(reading, lastAttempt: try t("2026-12-01T08:38:00Z"), now: try t("2026-12-01T08:40:00Z")))
-        #expect(AgyUsage.isDueOnOpen(reading, lastAttempt: try t("2026-12-01T08:20:00Z"), now: try t("2026-12-01T08:40:00Z")))
+        // Nothing or error report: no reset refresh.
+        #expect(!AgyUsage.needsResetRefresh(nil, lastAttempt: nil, now: try t("2026-12-01T13:17:00Z")))
+        #expect(!AgyUsage.needsResetRefresh(AgyUsage.unavailableReport(reason: "x", fetchedAt: try t("2026-12-01T13:10:00Z")), lastAttempt: nil, now: try t("2026-12-01T13:17:00Z")))
+        // Before the 5-hour window resets at 13:16:59: no.
+        #expect(!AgyUsage.needsResetRefresh(reading, lastAttempt: nil, now: try t("2026-12-01T13:16:00Z")))
+        // Once reset passes: yes, unless an attempt happened within the 60-second cooldown.
+        #expect(AgyUsage.needsResetRefresh(reading, lastAttempt: nil, now: try t("2026-12-01T13:17:00Z")))
+        #expect(!AgyUsage.needsResetRefresh(reading, lastAttempt: try t("2026-12-01T13:16:30Z"), now: try t("2026-12-01T13:17:00Z")))
+        #expect(AgyUsage.needsResetRefresh(reading, lastAttempt: try t("2026-12-01T13:16:00Z"), now: try t("2026-12-01T13:17:00Z")))
     }
 
     @Test func lastReadingSurvivesARelaunchAsQuotaNumbersOnly() throws {
@@ -245,9 +233,8 @@ struct AgyUsageTests {
         #expect(!text.contains("@"))
         #expect(!text.lowercased().contains("token"))
 
-        // A failed read or placeholder is never saved over a good reading.
+        // A failed read is never saved over a good reading.
         AgyUsage.saveReading(AgyUsage.failedReport(reason: "x", previous: reading, failedAt: Date()), to: url)
-        AgyUsage.saveReading(AgyUsage.awaitingReadReport(), to: url)
         #expect(AgyUsage.loadReading(from: url)?.fetchedAt == reading.fetchedAt)
         #expect(AgyUsage.loadReading(from: URL(fileURLWithPath: "/nonexistent/x.json")) == nil)
     }
@@ -263,7 +250,7 @@ struct AgyUsageTests {
         let first = try AgyUsage.decodeReport(try recorded(), fetchedAt: try iso("2026-12-01T08:17:00Z"))
         let second = try AgyUsage.decodeReport(try recorded(), fetchedAt: try iso("2026-12-01T08:32:00Z"))
 
-        let merged = base.merging(AgyUsage.awaitingReadReport()).merging(first).merging(second)
+        let merged = base.merging(first).merging(second)
         #expect(merged.reports.count == 2)
         #expect(merged.reports.filter { $0.provider == "google-antigravity" }.first?.fetchedAt == second.fetchedAt)
         // The omp snapshot's age is not reset by a Gemini reading.
