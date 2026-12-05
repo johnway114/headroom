@@ -44,21 +44,6 @@
       "metadata": { "accountId": "d8*" }
     },
     {
-      "provider": "xai-oauth",
-      "fetchedAt": 1787575367761,
-      "limits": [
-        {
-          "id": "xai-oauth:credits:1w",
-          "label": "SuperGrok Weekly Credits",
-          "scope": { "provider": "xai-oauth", "accountId": "ec*", "windowId": "1w", "shared": true },
-          "window": { "id": "1w", "label": "Weekly", "durationMs": 604800000, "resetsAt": 1787877721230 },
-          "amount": { "used": 35, "limit": 100, "remaining": 65, "usedFraction": 0.35, "remainingFraction": 0.65, "unit": "percent" },
-          "status": "ok"
-        }
-      ],
-      "metadata": { "accountId": "ec*", "email": "jo*" }
-    },
-    {
       "provider": "anthropic",
       "fetchedAt": 1787575504819,
       "limits": [

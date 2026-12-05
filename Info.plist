@@ -26,5 +26,7 @@
 	<true/>
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
+	<key>NSCalendarsFullAccessUsageDescription</key>
+	<string>Headroom creates and updates quota reset events in its own calendar. It does not read your appointments.</string>
 </dict>
 </plist>

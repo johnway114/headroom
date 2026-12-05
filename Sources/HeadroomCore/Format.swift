@@ -4,10 +4,7 @@ public enum ProviderStyle {
     public static func title(_ id: String) -> String {
         switch id {
         case "anthropic": "Anthropic"
-        case "openai-codex": "Codex"
-        case "openai": "OpenAI"
-        case "kimi-code": "Kimi"
-        case "xai-oauth", "xai": "xAI"
+        case "openai-codex", "openai": "OpenAI"
         case "google", "google-gemini-cli", "google-antigravity": "Gemini"
         case "github-copilot": "Copilot"
         case "cursor": "Cursor"
@@ -24,15 +21,23 @@ public enum ProviderStyle {
     public static func short(_ id: String) -> String {
         switch id {
         case "anthropic": "A"
-        case "openai-codex": "C"
-        case "openai": "O"
-        case "kimi-code": "K"
-        case "xai-oauth", "xai": "X"
+        case "openai-codex", "openai": "O"
         case "google", "google-gemini-cli", "google-antigravity": "G"
         case "github-copilot": "P"
         case "cursor": "R"
         default:
             String(title(id).prefix(1)).uppercased()
+        }
+    }
+
+    public static func aliases(for id: String) -> [String] {
+        switch id.lowercased() {
+        case "google-antigravity", "google-gemini-cli", "google", "gemini":
+            return ["google-antigravity", "google-gemini-cli", "google", "gemini"]
+        case "openai-codex", "openai", "codex":
+            return ["openai-codex", "openai", "codex"]
+        default:
+            return [id.lowercased()]
         }
     }
 }
@@ -83,10 +88,69 @@ public enum Format {
         return nil
     }
 
+    public static func limitGroup(_ limit: UsageLimit) -> String {
+        if limit.label.hasPrefix("Usage (") && limit.label.hasSuffix(")") {
+            let start = limit.label.index(limit.label.startIndex, offsetBy: 7)
+            let end = limit.label.index(before: limit.label.endIndex)
+            return String(limit.label[start..<end])
+        }
+        return limit.label
+    }
+
+    public static func limitLabel(_ limit: UsageLimit) -> String {
+        if limit.label.hasPrefix("Usage (") && limit.label.hasSuffix(")") {
+            let start = limit.label.index(limit.label.startIndex, offsetBy: 7)
+            let end = limit.label.index(before: limit.label.endIndex)
+            let service = String(limit.label[start..<end])
+            if let windowLabel = limit.window?.label, !windowLabel.isEmpty {
+                return "\(service) (\(windowLabel))"
+            }
+            return service
+        }
+        return limit.label
+    }
+
+    /// "just now", "12 min ago", "2 h 5 min ago", "3 d ago": how long ago an on-demand reading was taken.
+    public static func readAge(_ date: Date, now: Date = Date()) -> String {
+        let seconds = max(0, now.timeIntervalSince(date))
+        if seconds < 60 { return "just now" }
+        let minutes = Int(seconds / 60)
+        if minutes < 60 { return "\(minutes) min ago" }
+        if minutes < 24 * 60 {
+            let hours = minutes / 60
+            let rest = minutes % 60
+            return rest == 0 ? "\(hours) h ago" : "\(hours) h \(rest) min ago"
+        }
+        return "\(minutes / (24 * 60)) d ago"
+    }
+
+    /// Line shown under an Antigravity reading only when it is out of date.
+    /// Current readings share the popover header timestamp like every other provider.
+    public static func readingCaption(_ report: ProviderReport, now: Date = Date()) -> String? {
+        guard report.metadata?.source == AgyUsage.source,
+              report.stale == true,
+              !report.limits.isEmpty
+        else { return nil }
+        return "read \(readAge(report.fetchedDate, now: now)) · out of date"
+    }
+
     public static func tooltip(for snapshot: UsageSnapshot, now: Date = Date()) -> String {
         snapshot.groupedProviders.map { group in
-            let bits = group.reports.flatMap(\.limits).map { limit in
-                "\(limit.label) \(remainingPercent(limit.amount))%"
+            let limits: [UsageLimit]
+            if let overall = group.overallLimit {
+                limits = [overall]
+            } else {
+                limits = group.reports.flatMap(\.displayLimits)
+            }
+            var bits = limits.map { limit in
+                "\(limitLabel(limit)) \(remainingPercent(limit.amount))%"
+            }
+            if bits.isEmpty {
+                if group.reports.contains(where: { $0.stale == true }) {
+                    bits = ["not current"]
+                } else if group.reports.contains(where: { $0.unavailableReason != nil }) {
+                    bits = ["not available"]
+                }
             }
             return "\(ProviderStyle.title(group.provider)): \(bits.joined(separator: " · "))"
         }

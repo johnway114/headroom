@@ -46,6 +46,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return false
     }
 
+    func applicationWillTerminate(_ notification: Notification) {
+        store?.stopCaffeinate()
+    }
+
     private func alreadyRunning() -> Bool {
         let mine = Bundle.main.bundleIdentifier ?? "com.johnconway.headroom"
         let copies = NSRunningApplication.runningApplications(withBundleIdentifier: mine)
